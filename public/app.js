@@ -5556,11 +5556,7 @@
       let payload = null;
       try { payload = JSON.parse(ev.data); } catch { return; }
       if (!payload) return;
-      if (payload.type === 'hello') {
-        markLiveBadge();
-        return;
-      }
-      markLiveBadge(true);
+      if (payload.type === 'hello') return;
       scheduleRemoteReload(payload);
     };
 
@@ -5575,23 +5571,6 @@
     };
   }
 
-  function markLiveBadge(flash) {
-    const badge = document.getElementById('live-badge');
-    const text = document.getElementById('live-text');
-    if (!badge) return;
-    badge.classList.remove('hidden');
-    if (flash) {
-      if (text) text.textContent = 'Обновлено';
-      badge.classList.remove('flash');
-      void badge.offsetWidth;
-      badge.classList.add('flash');
-      clearTimeout(markLiveBadge._t);
-      markLiveBadge._t = setTimeout(() => {
-        if (text) text.textContent = 'Обновляется';
-        badge.classList.remove('flash');
-      }, 1800);
-    }
-  }
 
   // Страховка на случай, если SSE не проходит через прокси.
   // Опрашивает сервер раз в 15 секунд и обновляет, если данные изменились.
@@ -5624,7 +5603,6 @@
         }).join(';');
         if (fp !== lastFingerprint) {
           lastFingerprint = fp;
-          markLiveBadge(true);
           refreshSilently();
         }
       } catch { /* ignore */ }
