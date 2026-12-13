@@ -14,6 +14,8 @@
   let sheet = null; // {id, name, columns, rows}
   let columns = [];
   let rows = []; // [{id, order_index, cells:[{id,column_id,value}]}]
+  let merges = []; // [{id, row_id, column_from, column_to}]
+  let activeSheetId = null;
   let sortState = { columnId: null, dir: 'asc' }; // dir: asc|desc
   let selectedRowIds = new Set();
   let focusedCell = null; // { rowId, columnId } — текущая ячейка для навигации с клавиатуры
@@ -538,6 +540,96 @@
   }
 
   // HTML ячейки с учётом типа столбца (дата, время, день недели, СМИ)
+  // ---------- Оформление ячеек ----------
+  const FONT_SIZES = [11, 12, 13, 14, 16, 18, 20, 24];
+  const TEXT_COLORS = [
+    ['#1f2d3d', 'обычный'], ['#b4302a', 'красный'], ['#1f7a55', 'зелёный'],
+    ['#1a5a96', 'синий'], ['#a15b1f', 'оранжевый'], ['#5b3fb8', 'фиолетовый'],
+    ['#5f6f82', 'серый'],
+  ];
+
+  function applyCellStyle(td, style) {
+    if (!style) return;
+    if (style.bold) td.style.fontWeight = '700';
+    if (style.italic) td.style.fontStyle = 'italic';
+    if (style.underline) td.style.textDecoration = 'underline';
+    if (style.size) td.style.fontSize = style.size + 'px';
+    if (style.color) td.style.color = style.color;
+    if (style.bg) td.style.background = style.bg;
+    if (style.align) td.style.textAlign = style.align;
+    if (style.textMode === 'clip') {
+      td.style.overflow = 'hidden';
+      td.style.whiteSpace = 'nowrap';
+      td.style.textOverflow = 'ellipsis';
+    } else if (style.textMode === 'wrap') {
+      td.style.whiteSpace = 'normal';
+      td.style.wordBreak = 'break-word';
+    }
+  }
+
+  // объединение, накрывающее ячейку (или null)
+  function mergeCovering(rowId, columnId) {
+    for (const m of merges) {
+      if (m.row_id !== rowId) continue;
+      const fromIdx = columns.findIndex((c) => c.id === m.column_from);
+      const toIdx = columns.findIndex((c) => c.id === m.column_to);
+      const idx = columns.findIndex((c) => c.id === columnId);
+      if (fromIdx === -1 || toIdx === -1 || idx === -1) continue;
+      if (idx >= Math.min(fromIdx, toIdx) && idx <= Math.max(fromIdx, toIdx)) return m;
+    }
+    return null;
+  }
+
+  // стиль текущего выделения
+  function currentSelectionStyle() {
+    const refs = getSelectedCellRefs();
+    if (!refs.length) return {};
+    const ref = refs[0];
+    const row = rows.find((r) => r.id === ref.rowId);
+    const cell = row && (row.cells || []).find((c) => c.column_id === ref.columnId);
+    return (cell && cell.style) || {};
+  }
+
+  async function applyStyleToSelection(patch) {
+    if (!canEditNow()) return;
+    const refs = getSelectedCellRefs();
+    if (!refs.length) {
+      showToast('Сначала выделите ячейки', 'error');
+      return;
+    }
+
+    // сохраняем локально
+    refs.forEach((ref) => {
+      const row = rows.find((r) => r.id === ref.rowId);
+      if (!row) return;
+      let cell = (row.cells || []).find((c) => c.column_id === ref.columnId);
+      if (!cell) {
+        cell = { id: null, column_id: ref.columnId, value: '', style: null };
+        row.cells.push(cell);
+      }
+      cell.style = { ...(cell.style || {}), ...patch };
+    });
+
+    // применяем на экране без полной перерисовки
+    refs.forEach((ref) => {
+      const td = gridBody.querySelector(`td[data-row-id="${ref.rowId}"][data-col-id="${ref.columnId}"]`);
+      if (!td) return;
+      const row = rows.find((r) => r.id === ref.rowId);
+      const cell = row && (row.cells || []).find((c) => c.column_id === ref.columnId);
+      applyCellStyle(td, cell && cell.style);
+    });
+
+    try {
+      await apiFetch(`${API}/api/cell-styles`, {
+        method: 'PUT',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ cells: refs, style: patch }),
+      });
+    } catch (err) {
+      showToast('Не удалось сохранить оформление', 'error');
+    }
+  }
+
   function cellDisplayHtml(col, raw, row) {
     const kind = columnKind(col);
     if (kind === 'weekday') {
@@ -620,6 +712,7 @@
   }
 
   function paintSelection() {
+    if (typeof syncFormatBar === 'function') syncFormatBar();
     const b = selectionBounds();
     const rowIndex = b ? new Map(b.visible.map((row, i) => [row.id, i])) : null;
     const colIndex = new Map(columns.map((col, i) => [col.id, i]));
@@ -632,6 +725,241 @@
       td.classList.toggle('cell-selected', selected);
     });
     updateSelectionInfo();
+    positionFillHandle();
+  }
+
+  // ---------- Автозаполнение протяжкой ----------
+  let fillDrag = null;
+
+  function fillHandleEl() {
+    let h = document.getElementById('fill-handle');
+    if (!h) {
+      h = document.createElement('div');
+      h.id = 'fill-handle';
+      h.className = 'fill-handle hidden';
+      h.title = 'Потяните вниз, чтобы продолжить даты или числа';
+      h.addEventListener('mousedown', startFillDrag);
+      const wrapper = el('table-wrapper');
+      if (wrapper) wrapper.appendChild(h);
+    }
+    return h;
+  }
+
+  function positionFillHandle() {
+    const h = fillHandleEl();
+    if (!h) return;
+    const b = selectionBounds();
+    if (!b || !canEditNow()) { h.classList.add('hidden'); return; }
+
+    const lastRow = b.visible[b.r2];
+    const lastCol = columns[b.c2];
+    if (!lastRow || !lastCol) { h.classList.add('hidden'); return; }
+
+    const td = gridBody.querySelector(
+      `td[data-row-id="${lastRow.id}"][data-col-id="${lastCol.id}"]`
+    );
+    const wrapper = el('table-wrapper');
+    if (!td || !wrapper) { h.classList.add('hidden'); return; }
+
+    const tr = td.getBoundingClientRect();
+    const wr = wrapper.getBoundingClientRect();
+
+    // если ячейка вне видимой области — прячем
+    if (tr.bottom < wr.top || tr.top > wr.bottom || tr.right < wr.left || tr.right > wr.right) {
+      h.classList.add('hidden');
+      return;
+    }
+
+    h.classList.remove('hidden');
+    h.style.left = (tr.right - wr.left - 4) + 'px';
+    h.style.top = (tr.bottom - wr.top - 4) + 'px';
+  }
+
+  // определить шаг для значения: дата -> дни, число -> дельта
+  function inferFillValue(value, step) {
+    const raw = String(value ?? '').trim();
+    if (!raw) return '';
+
+    // дата
+    const d = parseDateValue(raw);
+    if (d) {
+      const nd = new Date(d.getTime());
+      nd.setDate(nd.getDate() + step);
+      return formatDateDisplayFromDate(nd);
+    }
+
+    // число (в том числе десятичное с запятой)
+    if (/^-?\d+([.,]\d+)?$/.test(raw)) {
+      const num = parseFloat(raw.replace(',', '.'));
+      if (!Number.isNaN(num)) {
+        const next = num + step;
+        const decimals = (raw.split(/[.,]/)[1] || '').length;
+        const out = decimals ? next.toFixed(decimals).replace('.', ',') : String(next);
+        return out;
+      }
+    }
+
+    // время ЧЧ:ММ — шаг в минутах не поддерживаем, повторяем значение
+    return raw;
+  }
+
+  function formatDateDisplayFromDate(d) {
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    return `${dd}.${mm}.${d.getFullYear()}`;
+  }
+
+  function startFillDrag(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!canEditNow()) return;
+    const b = selectionBounds();
+    if (!b) return;
+
+    fillDrag = {
+      r1: b.r1,
+      r2: b.r2,
+      c1: b.c1,
+      c2: b.c2,
+      targetRow: b.r2,
+      visible: b.visible,
+      startY: e.clientY,
+    };
+
+    document.addEventListener('mousemove', onFillMove);
+    document.addEventListener('mouseup', onFillEnd);
+    document.body.classList.add('fill-dragging');
+  }
+
+  function onFillMove(e) {
+    if (!fillDrag) return;
+    const wrapper = el('table-wrapper');
+    if (!wrapper) return;
+
+    // прокрутка при подходе к краю
+    const wr = wrapper.getBoundingClientRect();
+    if (e.clientY > wr.bottom - 30) wrapper.scrollTop += 12;
+    else if (e.clientY < wr.top + 30) wrapper.scrollTop -= 12;
+
+    const el2 = document.elementFromPoint(e.clientX, e.clientY);
+    const td = el2 && el2.closest && el2.closest('td[data-row-id]');
+    let idx = -1;
+    if (td && td.dataset.rowId) {
+      idx = fillDrag.visible.findIndex((r) => r.id === Number(td.dataset.rowId));
+    }
+    if (idx === -1) {
+      // по координате вертикали — грубая оценка
+      const rows = [...gridBody.querySelectorAll('tr[data-row-id]')];
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i].getBoundingClientRect();
+        if (e.clientY >= r.top && e.clientY <= r.bottom) { idx = i; break; }
+      }
+    }
+    if (idx < fillDrag.r2) idx = fillDrag.r2;
+    if (idx >= fillDrag.visible.length) idx = fillDrag.visible.length - 1;
+
+    fillDrag.targetRow = idx;
+    paintFillPreview();
+  }
+
+  function paintFillPreview() {
+    gridBody.querySelectorAll('td.fill-preview').forEach((td) => td.classList.remove('fill-preview'));
+    if (!fillDrag) return;
+    for (let i = fillDrag.r2 + 1; i <= fillDrag.targetRow; i++) {
+      const row = fillDrag.visible[i];
+      if (!row) continue;
+      for (let c = fillDrag.c1; c <= fillDrag.c2; c++) {
+        const col = columns[c];
+        if (!col) continue;
+        const td = gridBody.querySelector(`td[data-row-id="${row.id}"][data-col-id="${col.id}"]`);
+        if (td) td.classList.add('fill-preview');
+      }
+    }
+  }
+
+  function onFillEnd() {
+    document.removeEventListener('mousemove', onFillMove);
+    document.removeEventListener('mouseup', onFillEnd);
+    document.body.classList.remove('fill-dragging');
+
+    const st = fillDrag;
+    fillDrag = null;
+    gridBody.querySelectorAll('td.fill-preview').forEach((td) => td.classList.remove('fill-preview'));
+    if (!st || st.targetRow <= st.r2) return;
+
+    fillDown(st);
+  }
+
+  async function fillDown(st) {
+    const items = [];
+
+    for (let c = st.c1; c <= st.c2; c++) {
+      const col = columns[c];
+      if (!col || columnKind(col) === 'weekday') continue;
+
+      // значения источника в этом столбце
+      const srcRows = [];
+      for (let r = st.r1; r <= st.r2; r++) {
+        const row = st.visible[r];
+        if (row) srcRows.push({ row, value: String(getCellRaw(row, col.id) ?? '') });
+      }
+      if (!srcRows.length) continue;
+
+      const n = srcRows.length;
+      const filled = srcRows.filter((s) => s.value.trim());
+      if (!filled.length) continue;
+
+      for (let r = st.r2 + 1; r <= st.targetRow; r++) {
+        const row = st.visible[r];
+        if (!row) continue;
+        // позиция в цикле источника
+        const offset = (r - st.r2 - 1);
+        const baseIdx = offset % n;
+        const cycle = Math.floor(offset / n) + 1;
+        const base = srcRows[baseIdx];
+
+        // шаг: на сколько единиц сдвигать относительно источника
+        const step = cycle * n;
+        const value = inferFillValue(base.value, step);
+
+        setCellLocal(row.id, col.id, value);
+        items.push({ rowId: row.id, columnId: col.id, value });
+      }
+    }
+
+    if (!items.length) return;
+
+    try {
+      await apiFetch(`${API}/api/cells/batch`, {
+        method: 'PUT',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ cells: items }),
+      });
+
+      // пересчитать день недели для затронутых строк
+      const dateCol = columns.find((c) => columnKind(c) === 'date');
+      const wdCol = columns.find((c) => columnKind(c) === 'weekday');
+      if (dateCol && wdCol) {
+        const rowIds = new Set(items.filter((i) => i.columnId === dateCol.id).map((i) => i.rowId));
+        for (const rid of rowIds) {
+          const row = rows.find((r) => r.id === rid);
+          if (!row) continue;
+          const wd = weekdayFromDate(getCellRaw(row, dateCol.id));
+          setCellLocal(rid, wdCol.id, wd);
+          await apiFetch(`${API}/api/cells`, {
+            method: 'PUT',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ rowId: rid, columnId: wdCol.id, value: wd }),
+          });
+        }
+      }
+
+      renderBody();
+      showToast(`Заполнено ячеек: ${items.length}`, 'success');
+    } catch (err) {
+      showToast('Не удалось заполнить', 'error');
+      await loadSheet(sheet ? sheet.id : null);
+    }
   }
 
   function updateSelectionInfo() {
@@ -826,6 +1154,21 @@
         if (aNum && bNum) return (na - nb) * dir;
 
         return va.localeCompare(vb, 'ru', { numeric: true, sensitivity: 'base' }) * dir;
+      });
+    }
+
+    // При группировке по месяцам строки должны идти по дате,
+    // иначе один и тот же месяц повторяется несколькими блоками.
+    const grpDateCol = getDateColumnId();
+    if (groupByMonth && grpDateCol && !sortState.columnId) {
+      const dcol = grpDateCol;
+      list = list.slice().sort((a, b) => {
+        const da = parseDateValue(getCellRaw(a, dcol));
+        const db = parseDateValue(getCellRaw(b, dcol));
+        if (da && db) return da.getTime() - db.getTime();
+        if (da && !db) return -1;   // строки с датой выше «Без даты»
+        if (!da && db) return 1;
+        return 0;                    // без даты сохраняют исходный порядок
       });
     }
 
@@ -1263,9 +1606,21 @@
 
       // data cells
       columns.forEach((col, colIdx) => {
+        // ячейка поглощена объединением — не рисуем
+        const merge = mergeCovering(row.id, col.id);
+        if (merge && merge.column_from !== col.id) return;
+
         const td = document.createElement('td');
         td.dataset.rowId = String(row.id);
         td.dataset.colId = String(col.id);
+
+        // объединение: растягиваем на несколько столбцов
+        if (merge) {
+          const fromIdx = columns.findIndex((c) => c.id === merge.column_from);
+          const toIdx = columns.findIndex((c) => c.id === merge.column_to);
+          if (fromIdx !== -1 && toIdx > fromIdx) td.colSpan = toIdx - fromIdx + 1;
+          td.classList.add('merged-cell');
+        }
 
         // apply row height
         const rh = rowHeights[row.id];
@@ -1273,6 +1628,10 @@
 
         const kind = columnKind(col);
         const raw = getCellRaw(row, col.id);
+
+        // оформление ячейки (жирный, размер, цвет, выравнивание, обрезка)
+        const cellData = (row.cells || []).find((c) => c.column_id === col.id);
+        applyCellStyle(td, cellData && cellData.style);
 
         if (kind === 'weekday') {
           // день недели вычисляется автоматически из даты
@@ -2738,14 +3097,17 @@
   }
 
   // ---------- Data operations ----------
-  async function loadSheet() {
+  async function loadSheet(sheetId) {
     try {
-      const r = await apiFetch(`${API}/api/sheet`);
+      const url = sheetId ? `${API}/api/sheets/${sheetId}` : `${API}/api/sheet`;
+      const r = await apiFetch(url);
       if (!r.ok) throw new Error('Не удалось загрузить таблицу');
       const data = await r.json();
       sheet = { id: data.id, name: data.name, owner_id: data.owner_id };
+      activeSheetId = data.id;
       columns = data.columns || [];
       rows = data.rows || [];
+      merges = data.merges || [];
       colWidths = loadWidths();
       rowHeights = loadHeights();
       // Clean selected ids that no longer exist
@@ -2754,10 +3116,180 @@
       cellSelection = null;
       dragSelect = null;
       render();
+      renderSheetTabs();
     } catch (err) {
       console.error(err);
       showToast(err.message || 'Не удалось загрузить таблицу', 'error');
       statsEl.textContent = 'Ошибка загрузки данных';
+    }
+  }
+
+  // ---------- Вкладки листов ----------
+  let sheetList = [];
+
+  async function loadSheetList() {
+    try {
+      const r = await apiFetch(`${API}/api/sheets`);
+      if (!r.ok) return;
+      sheetList = await r.json();
+      renderSheetTabs();
+    } catch { /* ignore */ }
+  }
+
+  function renderSheetTabs() {
+    const host = el('sheet-tabs');
+    if (!host) return;
+    host.innerHTML = '';
+
+    sheetList.forEach((s) => {
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = 'sheet-tab' + (s.id === activeSheetId ? ' active' : '');
+      tab.textContent = s.name;
+      tab.title = s.name;
+      tab.addEventListener('click', () => {
+        if (s.id === activeSheetId) return;
+        loadSheet(s.id);
+      });
+      // контекстное меню: переименовать/удалить
+      tab.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        if (!canEditNow()) return;
+        openSheetTabMenu(s, e.clientX, e.clientY);
+      });
+      host.appendChild(tab);
+    });
+
+    if (canEditNow()) {
+      const add = document.createElement('button');
+      add.type = 'button';
+      add.className = 'sheet-tab-add';
+      add.textContent = '+';
+      add.title = 'Добавить лист';
+      add.addEventListener('click', createSheet);
+      host.appendChild(add);
+    }
+  }
+
+  async function createSheet() {
+    const name = prompt('Название нового листа:', 'Лист ' + (sheetList.length + 1));
+    if (!name || !name.trim()) return;
+    try {
+      const r = await apiFetch(`${API}/api/sheets`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Не удалось создать лист');
+      await loadSheetList();
+      await loadSheet(data.id);
+      showToast('Лист создан', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  let openTabMenu = null;
+  function openSheetTabMenu(s, x, y) {
+    closeSheetTabMenu();
+    const menu = document.createElement('div');
+    menu.className = 'cell-menu';
+    menu.style.position = 'fixed';
+
+    const makeItem = (label, icon, danger, action) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cell-menu-item' + (danger ? ' danger' : '');
+      const ic = document.createElement('span');
+      ic.className = 'cell-menu-icon';
+      ic.textContent = icon;
+      const tx = document.createElement('span');
+      tx.textContent = label;
+      b.appendChild(ic);
+      b.appendChild(tx);
+      b.addEventListener('click', () => { closeSheetTabMenu(); action(); });
+      return b;
+    };
+
+    const title = document.createElement('div');
+    title.className = 'cell-menu-title';
+    title.textContent = s.name;
+    menu.appendChild(title);
+
+    menu.appendChild(makeItem('Переименовать', '✎', false, () => renameSheet(s)));
+    menu.appendChild(makeItem('Дублировать лист', '⧉', false, () => duplicateSheet(s)));
+    const sep = document.createElement('div');
+    sep.className = 'cell-menu-sep';
+    menu.appendChild(sep);
+    menu.appendChild(makeItem('Удалить лист', '×', true, () => deleteSheet(s)));
+
+    document.body.appendChild(menu);
+    const r = menu.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(x, window.innerWidth - r.width - 8)) + 'px';
+    menu.style.top = Math.max(8, Math.min(y, window.innerHeight - r.height - 8)) + 'px';
+    openTabMenu = menu;
+  }
+
+  function closeSheetTabMenu() {
+    if (openTabMenu) { openTabMenu.remove(); openTabMenu = null; }
+  }
+
+  async function renameSheet(s) {
+    const name = prompt('Новое название листа:', s.name);
+    if (!name || !name.trim() || name.trim() === s.name) return;
+    try {
+      const r = await apiFetch(`${API}/api/sheets/${s.id}`, {
+        method: 'PATCH',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      if (!r.ok) throw new Error('Не удалось переименовать');
+      await loadSheetList();
+      if (s.id === activeSheetId) { sheet.name = name.trim(); }
+      showToast('Лист переименован', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function duplicateSheet(s) {
+    try {
+      const r = await apiFetch(`${API}/api/sheets/${s.id}/duplicate`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({}),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Не удалось скопировать');
+      await loadSheetList();
+      await loadSheet(data.id);
+      showToast('Лист скопирован', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function deleteSheet(s) {
+    if (sheetList.length <= 1) {
+      showToast('Нельзя удалить единственный лист', 'error');
+      return;
+    }
+    if (!confirm(`Удалить лист «${s.name}» со всеми данными?`)) return;
+    try {
+      const r = await apiFetch(`${API}/api/sheets/${s.id}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Не удалось удалить');
+      await loadSheetList();
+      if (s.id === activeSheetId && sheetList.length) {
+        await loadSheet(sheetList[0].id);
+      }
+      showToast('Лист удалён');
+    } catch (err) {
+      showToast(err.message, 'error');
     }
   }
 
@@ -4357,6 +4889,156 @@
   fullscreenExitBtn.addEventListener('click', () => setFullscreen(false));
   printBtn.addEventListener('click', () => window.print());
 
+  // ---------- Панель оформления ----------
+  function initFormatBar() {
+    const colorsHost = el('fmt-colors');
+    if (colorsHost) {
+      TEXT_COLORS.forEach(([hex, label]) => {
+        const sw = document.createElement('button');
+        sw.type = 'button';
+        sw.className = 'fmt-swatch';
+        sw.style.background = hex;
+        sw.title = label;
+        sw.dataset.color = hex;
+        sw.addEventListener('click', () => {
+          applyStyleToSelection({ color: hex });
+          syncFormatBar();
+        });
+        colorsHost.appendChild(sw);
+      });
+    }
+
+    const boldBtn = el('fmt-bold');
+    boldBtn && boldBtn.addEventListener('click', () => {
+      const cur = currentSelectionStyle();
+      applyStyleToSelection({ bold: !cur.bold });
+      syncFormatBar();
+    });
+
+    const italicBtn = el('fmt-italic');
+    italicBtn && italicBtn.addEventListener('click', () => {
+      const cur = currentSelectionStyle();
+      applyStyleToSelection({ italic: !cur.italic });
+      syncFormatBar();
+    });
+
+    const underBtn = el('fmt-underline');
+    underBtn && underBtn.addEventListener('click', () => {
+      const cur = currentSelectionStyle();
+      applyStyleToSelection({ underline: !cur.underline });
+      syncFormatBar();
+    });
+
+    const alignMap = { 'fmt-align-left': 'left', 'fmt-align-center': 'center', 'fmt-align-right': 'right' };
+    Object.entries(alignMap).forEach(([id, align]) => {
+      const b = el(id);
+      b && b.addEventListener('click', () => {
+        applyStyleToSelection({ align });
+        syncFormatBar();
+      });
+    });
+
+    const sizeSel = el('fmt-size');
+    sizeSel && sizeSel.addEventListener('change', () => {
+      applyStyleToSelection({ size: Number(sizeSel.value) });
+    });
+
+    const wrapBtn = el('fmt-wrap');
+    wrapBtn && wrapBtn.addEventListener('click', () => {
+      const cur = currentSelectionStyle();
+      applyStyleToSelection({ textMode: cur.textMode === 'wrap' ? null : 'wrap' });
+      syncFormatBar();
+    });
+
+    const clipBtn = el('fmt-clip');
+    clipBtn && clipBtn.addEventListener('click', () => {
+      const cur = currentSelectionStyle();
+      applyStyleToSelection({ textMode: cur.textMode === 'clip' ? null : 'clip' });
+      syncFormatBar();
+    });
+
+    const mergeBtn = el('fmt-merge');
+    mergeBtn && mergeBtn.addEventListener('click', mergeSelection);
+
+    const unmergeBtn = el('fmt-unmerge');
+    unmergeBtn && unmergeBtn.addEventListener('click', unmergeSelection);
+  }
+
+  function syncFormatBar() {
+    const cur = currentSelectionStyle();
+    const set = (id, on) => {
+      const b = el(id);
+      if (b) b.classList.toggle('active', Boolean(on));
+    };
+    set('fmt-bold', cur.bold);
+    set('fmt-italic', cur.italic);
+    set('fmt-underline', cur.underline);
+    set('fmt-align-left', cur.align === 'left');
+    set('fmt-align-center', cur.align === 'center');
+    set('fmt-align-right', cur.align === 'right');
+    set('fmt-wrap', cur.textMode === 'wrap');
+    set('fmt-clip', cur.textMode === 'clip');
+
+    const sizeSel = el('fmt-size');
+    if (sizeSel && cur.size) sizeSel.value = String(cur.size);
+
+    document.querySelectorAll('.fmt-swatch').forEach((sw) => {
+      sw.classList.toggle('active', sw.dataset.color === cur.color);
+    });
+  }
+
+  async function mergeSelection() {
+    if (!canEditNow() || !sheet) return;
+    const b = selectionBounds();
+    if (!b) { showToast('Выделите ячейки в одной строке', 'error'); return; }
+    if (b.r1 !== b.r2) {
+      showToast('Объединять можно только ячейки в одной строке', 'error');
+      return;
+    }
+    if (b.c1 === b.c2) { showToast('Выделите минимум две ячейки', 'error'); return; }
+    const rowId = b.visible[b.r1].id;
+    const colFrom = columns[b.c1].id;
+    const colTo = columns[b.c2].id;
+    try {
+      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/merge`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ rowId, columnFrom: colFrom, columnTo: colTo }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Не удалось объединить');
+      merges.push({ id: data.id, row_id: rowId, column_from: data.columnFrom, column_to: data.columnTo });
+      renderBody();
+      showToast('Ячейки объединены', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function unmergeSelection() {
+    if (!canEditNow() || !sheet) return;
+    const b = selectionBounds();
+    if (!b) { showToast('Выделите объединённую ячейку', 'error'); return; }
+    const rowId = b.visible[b.r1].id;
+    const colId = columns[b.c1].id;
+    try {
+      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/unmerge`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ rowId, columnId: colId }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Не удалось разъединить');
+      merges = merges.filter((m) => !(m.row_id === rowId && m.column_from === colId
+        || (m.row_id === rowId && m.column_to === colId)));
+      await loadSheet(sheet.id);
+      showToast('Ячейки разъединены', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+
   // экспорт в Excel — скачиваем через fetch, чтобы ушёл токен авторизации
   if (exportXlsxBtn) {
     exportXlsxBtn.addEventListener('click', async () => {
@@ -4565,6 +5247,87 @@
   });
 
   // ---------- Init ----------
+  // ---------- Напоминание о предстоящих мероприятиях ----------
+  const UPCOMING_DAYS = 7;
+  const UPCOMING_DISMISS_KEY = 'sheets_upcoming_dismissed';
+
+  function showUpcomingBanner() {
+    const banner = el('upcoming-banner');
+    const textEl = el('upcoming-text');
+    const listEl = el('upcoming-list');
+    if (!banner || !textEl || !listEl) return;
+
+    const dateCol = columns.find((c) => columnKind(c) === 'date');
+    if (!dateCol) { banner.classList.add('hidden'); return; }
+
+    const timeCol = columns.find((c) => columnKind(c) === 'time');
+    const titleCol = columns.find((c) => /мероприят/i.test(c.name));
+
+    const today = startOfDay(new Date());
+    const horizon = new Date(today);
+    horizon.setDate(horizon.getDate() + UPCOMING_DAYS);
+
+    const upcoming = [];
+    for (const row of rows) {
+      const d = parseDateValue(getCellRaw(row, dateCol.id));
+      if (!d) continue;
+      const ds = startOfDay(d);
+      if (ds.getTime() < today.getTime()) continue;
+      if (ds.getTime() > horizon.getTime()) continue;
+      upcoming.push({
+        date: ds,
+        time: timeCol ? normalizeTimeForInput(getCellRaw(row, timeCol.id)) : '',
+        title: titleCol ? String(getCellRaw(row, titleCol.id) || '') : '',
+      });
+    }
+
+    // сегодняшние — важнее, сортируем по дате
+    upcoming.sort((a, b) => a.date.getTime() - b.date.getTime());
+
+    if (!upcoming.length) { banner.classList.add('hidden'); return; }
+
+    // не показываем повторно до завтра, если закрыли
+    const dismissed = localStorage.getItem(UPCOMING_DISMISS_KEY);
+    const todayKey = today.toISOString().slice(0, 10);
+    if (dismissed === todayKey) { banner.classList.add('hidden'); return; }
+
+    const todayCount = upcoming.filter((u) => isSameDay(u.date, today)).length;
+    textEl.textContent = todayCount
+      ? `Сегодня ${todayCount} ${pluralRu(todayCount, 'мероприятие', 'мероприятия', 'мероприятий')}, на неделе — ещё ${upcoming.length - todayCount}`
+      : `На этой неделе — ${upcoming.length} ${pluralRu(upcoming.length, 'мероприятие', 'мероприятия', 'мероприятий')}`;
+
+    listEl.innerHTML = '';
+    upcoming.slice(0, 3).forEach((u) => {
+      const item = document.createElement('div');
+      item.className = 'upcoming-item';
+
+      const d = document.createElement('span');
+      d.className = 'u-date';
+      d.textContent = isSameDay(u.date, today) ? 'Сегодня' : formatDateDisplayFromDate(u.date);
+
+      const t = document.createElement('span');
+      t.className = 'u-time';
+      t.textContent = u.time ? u.time : '';
+
+      const title = document.createElement('span');
+      title.textContent = u.title ? '— ' + u.title : '';
+
+      item.appendChild(d);
+      if (u.time) item.appendChild(t);
+      item.appendChild(title);
+      listEl.appendChild(item);
+    });
+
+    if (upcoming.length > 3) {
+      const more = document.createElement('div');
+      more.className = 'upcoming-item';
+      more.textContent = `…и ещё ${upcoming.length - 3}`;
+      listEl.appendChild(more);
+    }
+
+    banner.classList.remove('hidden');
+  }
+
   async function init() {
     applyDensity();
     syncAuthUI();
@@ -4585,7 +5348,19 @@
       } catch { /* оффлайн — работаем на локальных данных */ }
     }
     syncAuthUI();
+    initFormatBar();
     await loadSheet();
+    await loadSheetList();
+    showUpcomingBanner();
+
+    const closeBtn = el('upcoming-close');
+    if (closeBtn) {
+      closeBtn.addEventListener('click', () => {
+        const banner = el('upcoming-banner');
+        if (banner) banner.classList.add('hidden');
+        localStorage.setItem(UPCOMING_DISMISS_KEY, new Date().toISOString().slice(0, 10));
+      });
+    }
   }
 
   init();

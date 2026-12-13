@@ -110,6 +110,50 @@
         </div>
       </div>
 
+      <!-- Панель оформления ячеек -->
+      <div class="toolbar toolbar-format auth-only hidden">
+        <div class="toolbar-group fmt-group">
+          <label class="field-label" for="fmt-size">Размер</label>
+          <select id="fmt-size" class="input input-select input-compact" title="Размер текста">
+            <option value="11">11</option>
+            <option value="12">12</option>
+            <option value="13">13</option>
+            <option value="14" selected>14</option>
+            <option value="16">16</option>
+            <option value="18">18</option>
+            <option value="20">20</option>
+            <option value="24">24</option>
+          </select>
+        </div>
+
+        <div class="toolbar-group fmt-group">
+          <button id="fmt-bold" class="fmt-btn" title="Жирный (Ctrl+B)"><b>Ж</b></button>
+          <button id="fmt-italic" class="fmt-btn" title="Курсив (Ctrl+I)"><i>К</i></button>
+          <button id="fmt-underline" class="fmt-btn" title="Подчёркнутый (Ctrl+U)"><u>Ч</u></button>
+        </div>
+
+        <div class="toolbar-group fmt-group">
+          <button id="fmt-align-left" class="fmt-btn" title="По левому краю">⇤</button>
+          <button id="fmt-align-center" class="fmt-btn" title="По центру">↔</button>
+          <button id="fmt-align-right" class="fmt-btn" title="По правому краю">⇥</button>
+        </div>
+
+        <div class="toolbar-group fmt-group">
+          <span class="field-label" style="margin:0;">Цвет</span>
+          <div id="fmt-colors" class="fmt-colors"></div>
+        </div>
+
+        <div class="toolbar-group fmt-group">
+          <button id="fmt-wrap" class="btn btn-ghost btn-small" title="Переносить текст по строкам">Перенос</button>
+          <button id="fmt-clip" class="btn btn-ghost btn-small" title="Обрезать текст по границе ячейки">Обрезка</button>
+        </div>
+
+        <div class="toolbar-group fmt-group">
+          <button id="fmt-merge" class="btn btn-ghost btn-small" title="Объединить выделенные ячейки в строке">Объединить</button>
+          <button id="fmt-unmerge" class="btn btn-ghost btn-small" title="Разъединить ячейки">Разъединить</button>
+        </div>
+      </div>
+
       <div class="toolbar toolbar-secondary">
         <div class="toolbar-group">
           <span class="stats" id="stats">Показано: 0 из 0</span>
@@ -160,6 +204,7 @@
         </table>
       </div>
       <div class="table-footer">
+        <div id="sheet-tabs" class="sheet-tabs"></div>
         <button id="fullscreen-exit-btn" class="btn btn-secondary btn-small hidden">Выйти из полноэкранного режима</button>
       </div>
     </section>
@@ -196,6 +241,16 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
+
+  <!-- Напоминание о предстоящих мероприятиях -->
+  <div id="upcoming-banner" class="upcoming-banner hidden" role="status">
+    <div class="upcoming-icon">🔔</div>
+    <div class="upcoming-body">
+      <div id="upcoming-text" class="upcoming-text"></div>
+      <div id="upcoming-list" class="upcoming-list"></div>
+    </div>
+    <button id="upcoming-close" class="upcoming-close" aria-label="Скрыть">×</button>
+  </div>
 
   <!-- Управление доступом -->
   <div id="users-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="users-title">

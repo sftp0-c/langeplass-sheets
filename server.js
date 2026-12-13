@@ -127,6 +127,24 @@ function initSchema() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS idx_history_sheet ON history(sheet_id, id DESC);
+
+    -- оформление ячеек
+    CREATE TABLE IF NOT EXISTS cell_styles (
+      row_id INTEGER NOT NULL,
+      column_id INTEGER NOT NULL,
+      style_json TEXT NOT NULL,
+      PRIMARY KEY (row_id, column_id)
+    );
+
+    -- объединённые ячейки (горизонтальное объединение в пределах строки)
+    CREATE TABLE IF NOT EXISTS cell_merges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sheet_id INTEGER NOT NULL,
+      row_id INTEGER NOT NULL,
+      column_from INTEGER NOT NULL,
+      column_to INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_merges_sheet ON cell_merges(sheet_id);
   `);
   saveDb();
 }
@@ -419,6 +437,44 @@ app.delete('/api/users/:id', authenticate, requireAdmin, (req, res) => {
 });
 
 // ---------- Sheets (публичное чтение) ----------
+// собирает полное состояние листа: столбцы, строки, ячейки, стили, объединения
+function buildSheetPayload(sheet) {
+  const columns = query(
+    'SELECT * FROM columns WHERE sheet_id = ? AND is_deleted = 0 ORDER BY order_index',
+    [sheet.id]
+  );
+  const rows = query(
+    'SELECT * FROM rows WHERE sheet_id = ? AND is_deleted = 0 ORDER BY order_index',
+    [sheet.id]
+  );
+
+  const rowsWithCells = rows.map((row) => {
+    const cells = query(
+      `SELECT c.id, c.column_id, c.value, cs.style_json
+       FROM cells c
+       LEFT JOIN cell_styles cs ON cs.row_id = c.row_id AND cs.column_id = c.column_id
+       WHERE c.row_id = ?`,
+      [row.id]
+    );
+    return {
+      ...row,
+      cells: cells.map((c) => ({
+        id: c.id,
+        column_id: c.column_id,
+        value: c.value,
+        style: c.style_json ? parseJsonSafe(c.style_json) : null,
+      })),
+    };
+  });
+
+  const merges = query(
+    'SELECT id, row_id, column_from, column_to FROM cell_merges WHERE sheet_id = ?',
+    [sheet.id]
+  );
+
+  return { ...sheet, columns, rows: rowsWithCells, merges };
+}
+
 app.get('/api/sheet', (_req, res) => {
   // одна таблица — возвращаем первую
   let sheet = query('SELECT * FROM sheets ORDER BY id LIMIT 1')[0];
@@ -429,23 +485,12 @@ app.get('/api/sheet', (_req, res) => {
     const info = run('INSERT INTO sheets (name, owner_id) VALUES (?, ?)', ['Мероприятия', ownerId]);
     sheet = query('SELECT * FROM sheets WHERE id = ?', [info.lastInsertRowid])[0];
   }
-  const columns = query(
-    'SELECT * FROM columns WHERE sheet_id = ? AND is_deleted = 0 ORDER BY order_index',
-    [sheet.id]
-  );
-  const rows = query(
-    'SELECT * FROM rows WHERE sheet_id = ? AND is_deleted = 0 ORDER BY order_index',
-    [sheet.id]
-  );
-  const rowsWithCells = rows.map((row) => {
-    const cells = query('SELECT id, column_id, value FROM cells WHERE row_id = ?', [row.id]);
-    return { ...row, cells };
-  });
-  res.json({ ...sheet, columns, rows: rowsWithCells });
+  res.json(buildSheetPayload(sheet));
 });
 
+// публичный список листов (вкладки)
 app.get('/api/sheets', (_req, res) => {
-  const sheets = query('SELECT * FROM sheets ORDER BY created_at DESC');
+  const sheets = query('SELECT id, name, created_at FROM sheets ORDER BY id');
   res.json(sheets);
 });
 
@@ -453,22 +498,7 @@ app.get('/api/sheets/:id', (req, res) => {
   const sheetId = parseInt(req.params.id, 10);
   const sheet = query('SELECT * FROM sheets WHERE id = ?', [sheetId])[0];
   if (!sheet) return res.status(404).json({ error: 'Не найдено' });
-
-  const columns = query(
-    'SELECT * FROM columns WHERE sheet_id = ? AND is_deleted = 0 ORDER BY order_index',
-    [sheetId]
-  );
-  const rows = query(
-    'SELECT * FROM rows WHERE sheet_id = ? AND is_deleted = 0 ORDER BY order_index',
-    [sheetId]
-  );
-
-  const rowsWithCells = rows.map((row) => {
-    const cells = query('SELECT id, column_id, value FROM cells WHERE row_id = ?', [row.id]);
-    return { ...row, cells };
-  });
-
-  res.json({ ...sheet, columns, rows: rowsWithCells });
+  res.json(buildSheetPayload(sheet));
 });
 
 // ---------- Sheets (только авторизация) ----------
@@ -1092,6 +1122,252 @@ app.put('/api/cells', authenticate, requireEdit, (req, res) => {
     }
     res.json({ id: info.lastInsertRowid });
   }
+});
+
+// пакетная запись значений (автозаполнение протяжкой, вставка диапазона)
+app.put('/api/cells/batch', authenticate, requireEdit, (req, res) => {
+  const items = Array.isArray(req.body && req.body.cells) ? req.body.cells : null;
+  if (!items || !items.length) {
+    return res.status(400).json({ error: 'Не переданы ячейки' });
+  }
+  if (items.length > 2000) {
+    return res.status(400).json({ error: 'Слишком много ячеек за раз' });
+  }
+
+  let saved = 0;
+  for (const it of items) {
+    if (!it || it.rowId == null || it.columnId == null) continue;
+    const value = it.value == null ? '' : String(it.value);
+    const existing = query(
+      'SELECT id FROM cells WHERE row_id = ? AND column_id = ?',
+      [it.rowId, it.columnId]
+    )[0];
+    if (existing) {
+      run('UPDATE cells SET value = ? WHERE id = ?', [value, existing.id]);
+    } else {
+      run('INSERT INTO cells (row_id, column_id, value) VALUES (?, ?, ?)',
+        [it.rowId, it.columnId, value]);
+    }
+    saved++;
+  }
+  res.json({ ok: true, saved });
+});
+
+// ---------- Оформление ячеек ----------
+const ALLOWED_ALIGN = ['left', 'center', 'right'];
+
+// сохранить стиль для набора ячеек
+app.put('/api/cell-styles', authenticate, requireEdit, (req, res) => {
+  const { cells, style } = req.body || {};
+  if (!Array.isArray(cells) || !cells.length) {
+    return res.status(400).json({ error: 'Не переданы ячейки' });
+  }
+  if (!style || typeof style !== 'object') {
+    return res.status(400).json({ error: 'Не передан стиль' });
+  }
+
+  // нормализуем: известные поля; null означает «сбросить свойство»
+  const clean = {};
+  const RESET = '__reset__';
+  if (style.bold === null) clean.bold = RESET;
+  else if (typeof style.bold === 'boolean') clean.bold = style.bold;
+
+  if (style.italic === null) clean.italic = RESET;
+  else if (typeof style.italic === 'boolean') clean.italic = style.italic;
+
+  if (style.underline === null) clean.underline = RESET;
+  else if (typeof style.underline === 'boolean') clean.underline = style.underline;
+
+  if (style.size === null) clean.size = RESET;
+  else if (Number.isFinite(style.size)) clean.size = Math.min(40, Math.max(8, Math.round(style.size)));
+
+  if (style.color === null) clean.color = RESET;
+  else if (typeof style.color === 'string' && /^#[0-9a-f]{6}$/i.test(style.color)) clean.color = style.color;
+
+  if (style.bg === null) clean.bg = RESET;
+  else if (typeof style.bg === 'string' && /^#[0-9a-f]{6}$/i.test(style.bg)) clean.bg = style.bg;
+
+  if (style.align === null) clean.align = RESET;
+  else if (ALLOWED_ALIGN.includes(style.align)) clean.align = style.align;
+
+  if (style.textMode === null) clean.textMode = RESET;
+  else if (['wrap', 'clip'].includes(style.textMode)) clean.textMode = style.textMode;
+
+  let saved = 0;
+  for (const c of cells) {
+    if (!c || c.rowId == null || c.columnId == null) continue;
+
+    // СЛИВАЕМ с уже сохранённым стилем, а не заменяем:
+    // иначе жирный сбрасывается при следующей смене выравнивания.
+    const existing = query(
+      'SELECT style_json FROM cell_styles WHERE row_id = ? AND column_id = ?',
+      [c.rowId, c.columnId]
+    )[0];
+    const prev = existing ? (parseJsonSafe(existing.style_json) || {}) : {};
+    const merged = {};
+    for (const k of Object.keys(prev)) {
+      if (prev[k] !== undefined && prev[k] !== null) merged[k] = prev[k];
+    }
+    for (const k of Object.keys(clean)) {
+      if (clean[k] === RESET) delete merged[k];
+      else merged[k] = clean[k];
+    }
+    const json = JSON.stringify(merged);
+
+    if (existing) {
+      run('UPDATE cell_styles SET style_json = ? WHERE row_id = ? AND column_id = ?',
+        [json, c.rowId, c.columnId]);
+    } else {
+      run('INSERT INTO cell_styles (row_id, column_id, style_json) VALUES (?, ?, ?)',
+        [c.rowId, c.columnId, json]);
+    }
+    saved++;
+  }
+  const responseStyle = {};
+  for (const k of Object.keys(clean)) {
+    if (clean[k] !== RESET) responseStyle[k] = clean[k];
+  }
+  res.json({ ok: true, saved, style: responseStyle });
+});
+
+// ---------- Объединение ячеек ----------
+app.post('/api/sheets/:id/merge', authenticate, requireEdit, (req, res) => {
+  const sheetId = parseInt(req.params.id, 10);
+  const { rowId, columnFrom, columnTo } = req.body || {};
+  if (rowId == null || columnFrom == null || columnTo == null) {
+    return res.status(400).json({ error: 'Не указан диапазон' });
+  }
+  if (columnFrom === columnTo) {
+    return res.status(400).json({ error: 'Нужно минимум две ячейки' });
+  }
+  const from = Math.min(columnFrom, columnTo);
+  const to = Math.max(columnFrom, columnTo);
+
+  // нельзя объединять пересекающиеся диапазоны в одной строке
+  const clash = query(
+    'SELECT id FROM cell_merges WHERE sheet_id = ? AND row_id = ? AND NOT (column_to < ? OR column_from > ?)',
+    [sheetId, rowId, from, to]
+  )[0];
+  if (clash) return res.status(400).json({ error: 'Ячейки уже объединены' });
+
+  const info = run(
+    'INSERT INTO cell_merges (sheet_id, row_id, column_from, column_to) VALUES (?, ?, ?, ?)',
+    [sheetId, rowId, from, to]
+  );
+  res.json({ id: info.lastInsertRowid, rowId, columnFrom: from, columnTo: to });
+});
+
+app.post('/api/sheets/:id/unmerge', authenticate, requireEdit, (req, res) => {
+  const sheetId = parseInt(req.params.id, 10);
+  const { rowId, columnId } = req.body || {};
+  if (rowId == null || columnId == null) {
+    return res.status(400).json({ error: 'Не указана ячейка' });
+  }
+  const m = query(
+    'SELECT id FROM cell_merges WHERE sheet_id = ? AND row_id = ? AND column_from <= ? AND column_to >= ?',
+    [sheetId, rowId, columnId, columnId]
+  )[0];
+  if (!m) return res.status(404).json({ error: 'Объединения нет' });
+  run('DELETE FROM cell_merges WHERE id = ?', [m.id]);
+  res.json({ ok: true });
+});
+
+// ---------- Листы ----------
+app.post('/api/sheets/:id/duplicate', authenticate, requireEdit, (req, res) => {
+  const srcId = parseInt(req.params.id, 10);
+  const src = query('SELECT * FROM sheets WHERE id = ?', [srcId])[0];
+  if (!src) return res.status(404).json({ error: 'Лист не найден' });
+
+  const name = String((req.body && req.body.name) || '').trim() || (src.name + ' (копия)');
+  const info = run('INSERT INTO sheets (name, owner_id) VALUES (?, ?)', [name, req.user.id]);
+  const newId = info.lastInsertRowid;
+
+  // копируем столбцы, запоминая соответствие id
+  const cols = query(
+    'SELECT * FROM columns WHERE sheet_id = ? AND is_deleted = 0 ORDER BY order_index', [srcId]
+  );
+  const colMap = {};
+  for (const c of cols) {
+    const r = run(
+      'INSERT INTO columns (sheet_id, name, type, order_index) VALUES (?, ?, ?, ?)',
+      [newId, c.name, c.type, c.order_index]
+    );
+    colMap[c.id] = r.lastInsertRowid;
+  }
+
+  // копируем строки и значения
+  const rowsSrc = query(
+    'SELECT * FROM rows WHERE sheet_id = ? AND is_deleted = 0 ORDER BY order_index', [srcId]
+  );
+  for (const row of rowsSrc) {
+    const r = run('INSERT INTO rows (sheet_id, order_index) VALUES (?, ?)', [newId, row.order_index]);
+    const newRowId = r.lastInsertRowid;
+    const cells = query('SELECT column_id, value FROM cells WHERE row_id = ?', [row.id]);
+    for (const cell of cells) {
+      const newCol = colMap[cell.column_id];
+      if (newCol == null) continue;
+      run('INSERT INTO cells (row_id, column_id, value) VALUES (?, ?, ?)',
+        [newRowId, newCol, cell.value]);
+    }
+    // стили
+    const styles = query('SELECT column_id, style_json FROM cell_styles WHERE row_id = ?', [row.id]);
+    for (const st of styles) {
+      const newCol = colMap[st.column_id];
+      if (newCol == null) continue;
+      run('INSERT INTO cell_styles (row_id, column_id, style_json) VALUES (?, ?, ?)',
+        [newRowId, newCol, st.style_json]);
+    }
+  }
+
+  // объединения
+  const merges = query('SELECT * FROM cell_merges WHERE sheet_id = ?', [srcId]);
+  const rowMap = {};
+  // восстановим соответствие строк по order_index
+  const newRows = query('SELECT * FROM rows WHERE sheet_id = ? ORDER BY order_index', [newId]);
+  rowsSrc.forEach((oldRow, i) => {
+    if (newRows[i]) rowMap[oldRow.id] = newRows[i].id;
+  });
+  for (const m of merges) {
+    const nr = rowMap[m.row_id];
+    const cf = colMap[m.column_from];
+    const ct = colMap[m.column_to];
+    if (nr == null || cf == null || ct == null) continue;
+    run('INSERT INTO cell_merges (sheet_id, row_id, column_from, column_to) VALUES (?, ?, ?, ?)',
+      [newId, nr, cf, ct]);
+  }
+
+  res.json({ id: newId, name });
+});
+
+app.patch('/api/sheets/:id', authenticate, requireEdit, (req, res) => {
+  const sheetId = parseInt(req.params.id, 10);
+  const name = String((req.body && req.body.name) || '').trim();
+  if (!name) return res.status(400).json({ error: 'Название не может быть пустым' });
+  const sheet = query('SELECT id FROM sheets WHERE id = ?', [sheetId])[0];
+  if (!sheet) return res.status(404).json({ error: 'Лист не найден' });
+  run('UPDATE sheets SET name = ? WHERE id = ?', [name, sheetId]);
+  res.json({ ok: true, name });
+});
+
+app.delete('/api/sheets/:id', authenticate, requireEdit, (req, res) => {
+  const sheetId = parseInt(req.params.id, 10);
+  const total = query('SELECT COUNT(*) c FROM sheets')[0].c;
+  if (total <= 1) return res.status(400).json({ error: 'Нельзя удалить единственный лист' });
+
+  const sheet = query('SELECT id FROM sheets WHERE id = ?', [sheetId])[0];
+  if (!sheet) return res.status(404).json({ error: 'Лист не найден' });
+
+  const rowIds = query('SELECT id FROM rows WHERE sheet_id = ?', [sheetId]).map((r) => r.id);
+  for (const rid of rowIds) {
+    run('DELETE FROM cells WHERE row_id = ?', [rid]);
+    run('DELETE FROM cell_styles WHERE row_id = ?', [rid]);
+  }
+  run('DELETE FROM rows WHERE sheet_id = ?', [sheetId]);
+  run('DELETE FROM columns WHERE sheet_id = ?', [sheetId]);
+  run('DELETE FROM cell_merges WHERE sheet_id = ?', [sheetId]);
+  run('DELETE FROM sheets WHERE id = ?', [sheetId]);
+
+  res.json({ ok: true });
 });
 
 // ---------- Служебное ----------
