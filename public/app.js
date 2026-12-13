@@ -1,7 +1,17 @@
 (() => {
   'use strict';
 
-  const API = '';
+  // Базовый путь API. Приложение может отдаваться как с корня (/),
+  // так и из подкаталога (например, /lpctl/). Определяем по адресу страницы,
+  // иначе запросы к /api/* уйдут мимо приложения и вернут 404.
+  const API = (() => {
+    const path = window.location.pathname || '/';
+    let base = path;
+    // если в последнем сегменте есть точка — это файл, отбрасываем его
+    if (/\/[^/]*\.[^/]*$/.test(base)) base = base.replace(/\/[^/]*$/, '');
+    base = base.replace(/\/+$/, ''); // убираем хвостовые слэши
+    return base;
+  })();
   const MAX_COLUMNS = 20;
   const STORAGE_TOKEN_KEY = 'sheets_token';
   const STORAGE_USER_KEY = 'sheets_user';
