@@ -49,7 +49,96 @@ app.use(express.json({ limit: '2mb' }));
 // статика — абсолютным путём, чтобы работало из любого рабочего каталога
 app.use(express.static(path.join(__dirname, 'public')));
 
+// ---------- События реального времени (SSE) ----------
+// Каждый открытый браузер держит поток /api/events. После любого изменения
+// сервер шлёт событие всем, кроме вкладки, которая это изменение сделала.
+const sseClients = new Set();
+
+function sseSend(res, payload) {
+  try {
+    res.write('data: ' + JSON.stringify(payload) + '\n\n');
+  } catch { /* соединение закрылось */ }
+}
+
+function broadcast(type, data, originClientId) {
+  const payload = { type, ...(data || {}), at: Date.now() };
+  for (const client of sseClients) {
+    if (originClientId && client.clientId === originClientId) continue;
+    sseSend(client.res, payload);
+  }
+}
+
+function clientIdOf(req) {
+  // EventSource не умеет заголовки — ему id приходит в query
+  const q = req.query && req.query.client;
+  const v = req.headers['x-client-id'] || (typeof q === 'string' ? q : '');
+  return typeof v === 'string' ? v.slice(0, 64) : '';
+}
+
+app.get('/api/events', (req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 3000\n\n');
+
+  const client = {
+    res,
+    clientId: clientIdOf(req) || ('anon-' + Math.random().toString(36).slice(2)),
+  };
+  sseClients.add(client);
+
+  sseSend(res, { type: 'hello', at: Date.now() });
+
+  const ping = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch { /* ignore */ }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(ping);
+    sseClients.delete(client);
+  });
+});
+
 let db;
+
+// Один middleware на все маршруты: после успешной мутации рассылаем событие.
+// Так не нужно добавлять broadcast в каждый из 20 эндпоинтов.
+app.use((req, res, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  if (!req.path.startsWith('/api/')) return next();
+  // не рассылаем на: вход, поток событий, управление пользователями
+  if (req.path === '/api/login' || req.path === '/api/events') return next();
+  if (req.path.startsWith('/api/users') || req.path === '/api/me') return next();
+
+  res.on('finish', () => {
+    if (res.statusCode >= 400) return;
+
+    // тип события и номер листа — из пути
+    let type = 'data';
+    let sheetId = null;
+
+    const m = req.path.match(/^\/api\/sheets\/(\d+)/);
+    if (m) {
+      sheetId = Number(m[1]);
+      type = 'sheet';
+    } else if (req.path === '/api/sheets') {
+      type = 'sheets';
+    } else if (req.path.startsWith('/api/cells') || req.path.startsWith('/api/cell-styles')) {
+      type = 'cells';
+      if (req.body && req.body.rowId != null) {
+        // номер листа не знаем без запроса — клиент перезагрузит текущий
+      }
+    } else if (req.path.startsWith('/api/history')) {
+      type = 'history';
+    }
+
+    broadcast(type, { sheetId }, clientIdOf(req));
+  });
+  next();
+});
 
 function saveDb() {
   const data = db.export();

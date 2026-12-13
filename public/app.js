@@ -6,6 +6,20 @@
   const STORAGE_TOKEN_KEY = 'sheets_token';
   const STORAGE_USER_KEY = 'sheets_user';
 
+  // идентификатор этой вкладки — чтобы не перезагружаться от собственных правок
+  const CLIENT_ID = (() => {
+    try {
+      let id = sessionStorage.getItem('sheets_client_id');
+      if (!id) {
+        id = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        sessionStorage.setItem('sheets_client_id', id);
+      }
+      return id;
+    } catch {
+      return 'c' + Math.random().toString(36).slice(2, 10);
+    }
+  })();
+
   // ---------- State ----------
   let token = localStorage.getItem(STORAGE_TOKEN_KEY) || '';
   let currentUser = null;
@@ -185,7 +199,7 @@
   }
 
   function authHeaders(extra = {}) {
-    return { ...extra, Authorization: `Bearer ${token}` };
+    return { ...extra, Authorization: `Bearer ${token}`, 'X-Client-Id': CLIENT_ID };
   }
 
   function setAuth(t, user) {
@@ -234,7 +248,9 @@
   }
 
   function apiFetch(url, options = {}) {
-    return fetch(url, options);
+    // всегда передаём id вкладки, чтобы сервер не будил её её же правками
+    const headers = { ...(options.headers || {}), 'X-Client-Id': CLIENT_ID };
+    return fetch(url, { ...options, headers });
   }
 
   function normalizeText(v) {
@@ -1945,6 +1961,7 @@
   }
 
   function closeLinkModal() {
+    setTimeout(flushPendingReload, 50);
     linkModal.classList.add('hidden');
     linkErr.textContent = '';
     linkModalCell = null;
@@ -2239,6 +2256,7 @@
     const row = rows.find((r) => r.id === rowId);
     td.innerHTML = col && row ? cellDisplayHtml(col, original, row) : renderCellValue(original);
     setFocusedCell(rowId, columnId, false);
+    setTimeout(flushPendingReload, 50);
   }
 
   async function finishCellEdit(edit, silent) {
@@ -2285,10 +2303,12 @@
         type: 'cells',
         changes: [{ rowId, columnId, before: original, after: newValue }],
       });
+      flushPendingReload();
     } catch (err) {
       setCellLocal(rowId, columnId, original);
       td.innerHTML = display(original);
       if (!silent) showToast(err.message || 'Ошибка сохранения', 'error');
+      flushPendingReload();
     }
   }
 
@@ -3743,6 +3763,7 @@
   }
 
   function closeRowForm() {
+    setTimeout(flushPendingReload, 50);
     rowFormModal.classList.add('hidden');
     rowFormErr.textContent = '';
     rowFormFields.innerHTML = '';
@@ -4386,6 +4407,7 @@
   }
 
   function closeUsersModal() {
+    setTimeout(flushPendingReload, 50);
     usersModal.classList.add('hidden');
   }
 
@@ -5328,6 +5350,138 @@
     banner.classList.remove('hidden');
   }
 
+  // ---------- Реальное время ----------
+  let sseSource = null;
+  let pendingReload = false;
+  let reloadTimer = null;
+
+  function connectRealtime() {
+    if (sseSource) return;
+    try {
+      sseSource = new EventSource(API + '/api/events?client=' + encodeURIComponent(CLIENT_ID));
+    } catch { return; }
+
+    sseSource.onmessage = (ev) => {
+      let payload = null;
+      try { payload = JSON.parse(ev.data); } catch { return; }
+      if (!payload) return;
+      if (payload.type === 'hello') {
+        markLiveBadge();
+        return;
+      }
+      markLiveBadge(true);
+      scheduleRemoteReload(payload);
+    };
+
+    sseSource.onerror = () => {
+      // браузер сам переподключится (retry: 3000), ничего не делаем
+    };
+  }
+
+  function markLiveBadge(flash) {
+    const badge = document.getElementById('live-badge');
+    const text = document.getElementById('live-text');
+    if (!badge) return;
+    badge.classList.remove('hidden');
+    if (flash) {
+      if (text) text.textContent = 'Обновлено';
+      badge.classList.remove('flash');
+      void badge.offsetWidth;
+      badge.classList.add('flash');
+      clearTimeout(markLiveBadge._t);
+      markLiveBadge._t = setTimeout(() => {
+        if (text) text.textContent = 'Обновляется';
+        badge.classList.remove('flash');
+      }, 1800);
+    }
+  }
+
+  function scheduleRemoteReload(payload) {
+    // свои изменения не перезагружаем (на всякий случай — сервер их и так не шлёт)
+    clearTimeout(reloadTimer);
+    reloadTimer = setTimeout(() => applyRemoteChange(payload), 350);
+  }
+
+  function applyRemoteChange(payload) {
+    // если пользователь редактирует ячейку — откладываем, чтобы не потерять ввод
+    if (activeEdit) {
+      pendingReload = true;
+      return;
+    }
+    if (riskOfLosingInput()) {
+      pendingReload = true;
+      return;
+    }
+
+    const targetSheet = payload && payload.sheetId;
+
+    // изменения на другом листе — только обновляем список вкладок
+    if (targetSheet && sheet && targetSheet !== sheet.id) {
+      loadSheetList();
+      return;
+    }
+
+    if (payload && payload.type === 'sheets') {
+      loadSheetList();
+      return;
+    }
+
+    refreshSilently();
+  }
+
+  // есть ли незавершённый ввод (модалка, редактор)
+  function riskOfLosingInput() {
+    const modalOpen = ['row-form-modal', 'link-modal', 'users-modal', 'history-panel']
+      .some((id) => {
+        const e = document.getElementById(id);
+        return e && !e.classList.contains('hidden');
+      });
+    if (modalOpen) return true;
+    const inp = document.querySelector('.cell-input, .cell-select');
+    return Boolean(inp);
+  }
+
+  // перечитать данные, сохранив позицию прокрутки и выделение
+  async function refreshSilently() {
+    if (!sheet) return;
+    const wrapper = el('table-wrapper');
+    const scrollTop = wrapper ? wrapper.scrollTop : 0;
+    const scrollLeft = wrapper ? wrapper.scrollLeft : 0;
+    const keepFocus = focusedCell ? { ...focusedCell } : null;
+    const keepSel = cellSelection ? { ...cellSelection } : null;
+
+    try {
+      const r = await apiFetch(API + '/api/sheets/' + sheet.id);
+      if (!r.ok) return;
+      const data = await r.json();
+
+      columns = data.columns || [];
+      rows = data.rows || [];
+      merges = data.merges || [];
+      sheet = { id: data.id, name: data.name, owner_id: data.owner_id };
+
+      // восстановить фокус, если ячейка ещё существует
+      if (keepFocus && rows.some((x) => x.id === keepFocus.rowId)) focusedCell = keepFocus;
+      if (keepSel && rows.some((x) => x.id === keepSel.anchorRowId)) cellSelection = keepSel;
+
+      render();
+      if (wrapper) {
+        wrapper.scrollTop = scrollTop;
+        wrapper.scrollLeft = scrollLeft;
+      }
+      if (sheet && historyPanel && !historyPanel.classList.contains('hidden')) {
+        loadHistory();
+      }
+    } catch { /* сеть недоступна — попробуем в следующий раз */ }
+  }
+
+  // если во время ввода пришли чужие изменения — применяем после завершения
+  function flushPendingReload() {
+    if (!pendingReload) return;
+    pendingReload = false;
+    refreshSilently();
+  }
+
   async function init() {
     applyDensity();
     syncAuthUI();
@@ -5351,6 +5505,7 @@
     initFormatBar();
     await loadSheet();
     await loadSheetList();
+    connectRealtime();
     showUpcomingBanner();
 
     const closeBtn = el('upcoming-close');
