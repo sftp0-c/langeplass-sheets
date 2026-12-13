@@ -46,8 +46,16 @@ app.use(cors(ALLOWED_ORIGINS.length
 
 app.use(express.json({ limit: '2mb' }));
 
-// статика — абсолютным путём, чтобы работало из любого рабочего каталога
-app.use(express.static(path.join(__dirname, 'public')));
+// статика — абсолютным путём, чтобы работало из любого рабочего каталога.
+// app.js и style.css отдаём с обязательной перепроверкой: иначе после
+// обновления сервера браузер держит старую версию и «живое обновление» не работает.
+app.use(express.static(path.join(__dirname, 'public'), {
+  setHeaders(res, filePath) {
+    if (/\.(html|js|css)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    }
+  },
+}));
 
 // ---------- События реального времени (SSE) ----------
 // Каждый открытый браузер держит поток /api/events. После любого изменения

@@ -5374,7 +5374,13 @@
     };
 
     sseSource.onerror = () => {
-      // браузер сам переподключится (retry: 3000), ничего не делаем
+      // Браузер сам переподключится (retry: 3000).
+      // Но если SSE блокирует прокси/расширение — включаем страховочный опрос.
+      startFallbackPolling();
+    };
+
+    sseSource.onopen = () => {
+      stopFallbackPolling();
     };
   }
 
@@ -5393,6 +5399,51 @@
         if (text) text.textContent = 'Обновляется';
         badge.classList.remove('flash');
       }, 1800);
+    }
+  }
+
+  // Страховка на случай, если SSE не проходит через прокси.
+  // Опрашивает сервер раз в 15 секунд и обновляет, если данные изменились.
+  let fallbackTimer = null;
+  let lastFingerprint = '';
+
+  function dataFingerprint() {
+    // дешёвый отпечаток состояния: количество строк + значение первой ячейки каждого ряда
+    return rows.length + '|' + rows.map((r) => {
+      const c = (r.cells || []).find((x) => String(x.value || '').trim());
+      return r.id + ':' + (c ? c.value : '');
+    }).join(';');
+  }
+
+  function startFallbackPolling() {
+    if (fallbackTimer) return;
+    lastFingerprint = dataFingerprint();
+    fallbackTimer = setInterval(async () => {
+      if (!sheet) return;
+      if (document.hidden) return;
+      if (riskOfLosingInput()) return;
+      try {
+        const r = await apiFetch(API + '/api/sheets/' + sheet.id);
+        if (!r.ok) return;
+        const data = await r.json();
+        const nextRows = data.rows || [];
+        const fp = nextRows.length + '|' + nextRows.map((x) => {
+          const c = (x.cells || []).find((y) => String(y.value || '').trim());
+          return x.id + ':' + (c ? c.value : '');
+        }).join(';');
+        if (fp !== lastFingerprint) {
+          lastFingerprint = fp;
+          markLiveBadge(true);
+          refreshSilently();
+        }
+      } catch { /* ignore */ }
+    }, 15000);
+  }
+
+  function stopFallbackPolling() {
+    if (fallbackTimer) {
+      clearInterval(fallbackTimer);
+      fallbackTimer = null;
     }
   }
 
