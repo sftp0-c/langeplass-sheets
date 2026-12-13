@@ -1,0 +1,13 @@
+# Нормализация переводов строк: в репозитории — LF.
+# Без этого Windows-копия кладёт CRLF, и shell-скрипты/Dockerfile на Linux
+# ломаются (например, `#!/usr/bin/env bash\r`).
+* text=auto eol=lf
+
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf

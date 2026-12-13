@@ -1,0 +1,12 @@
+node_modules/
+data.sqlite
+data.sqlite.tmp
+*.db
+.env
+*.log
+logs/
+.git
+.gitignore
+Dockerfile
+docker-compose.yml
+.dockerignore

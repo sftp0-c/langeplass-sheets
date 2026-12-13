@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>План мероприятий — Администрация города Лангепас</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=PT+Sans:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Шапка -->
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="48" height="48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="24" cy="24" r="22" stroke="#d6c38a" stroke-width="2" fill="#0f3f6e"/>
+            <path d="M24 10 L28 18 L37 19 L30.5 25.5 L32.5 35 L24 29.5 L15.5 35 L17.5 25.5 L11 19 L20 18 Z" fill="#d6c38a"/>
+            <path d="M14 36 C17 33 21 32 24 32 C27 32 31 33 34 36" stroke="#d6c38a" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-suptitle">Ханты-Мансийский автономный округ — Югра</div>
+          <div class="brand-title">Администрация города Лангепас</div>
+          <div class="brand-subtitle">План мероприятий</div>
+        </div>
+      </div>
+        <div class="header-actions">
+          <div id="user-badge" class="user-badge hidden">
+            <span class="user-badge-dot"></span>
+            <span id="user-name"></span>
+            <span id="user-role" class="user-badge-role"></span>
+          </div>
+          <button id="users-btn" class="btn btn-light admin-only hidden" title="Управление доступом">Пользователи</button>
+          <button id="history-btn" class="btn btn-light auth-only hidden" title="История изменений">История</button>
+          <button id="login-open-btn" class="btn btn-light">Войти для редактирования</button>
+          <button id="logout-btn" class="btn btn-light hidden">Выйти</button>
+        </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <!-- Панель инструментов -->
+    <section class="panel">
+      <div class="panel-top">
+        <div class="panel-title-wrap">
+          <h1 class="panel-title">Единый план мероприятий</h1>
+          <p class="panel-hint" id="access-hint">Режим просмотра. Для внесения изменений выполните вход.</p>
+        </div>
+        <div class="panel-top-actions">
+          <button id="export-xlsx-btn" class="btn btn-secondary auth-only hidden" title="Скачать таблицу в формате Excel">
+            <span class="btn-icon">↓</span> Экспорт Excel
+          </button>
+          <button id="export-csv-btn" class="btn btn-secondary" title="Скачать таблицу в формате CSV">
+            <span class="btn-icon">↓</span> Экспорт CSV
+          </button>
+          <button id="import-csv-btn" class="btn btn-secondary auth-only hidden" title="Загрузить данные из CSV">
+            <span class="btn-icon">↑</span> Импорт CSV
+          </button>
+          <button id="insert-link-btn" class="btn btn-secondary auth-only hidden" title="Вставить гиперссылку в ячейку (Ctrl+K при редактировании)">
+            <span class="btn-icon">🔗</span> Ссылка
+          </button>
+          <input type="file" id="import-file" accept=".csv,text/csv" class="hidden">
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-group toolbar-group-search">
+          <label class="field-label" for="search-input">Поиск по таблице</label>
+          <div class="search-wrap">
+            <span class="search-icon">⌕</span>
+            <input type="text" id="search-input" class="input input-search" placeholder="Введите текст для поиска...">
+          </div>
+        </div>
+
+        <div class="toolbar-group toolbar-group-date">
+          <span class="field-label field-label-group">Фильтр по дате</span>
+          <div class="date-filter-row">
+            <select id="date-preset-filter" class="input input-select" title="Период">
+              <option value="all">Все записи</option>
+              <option value="today">Сегодня</option>
+              <option value="week">Текущая неделя</option>
+              <option value="month">Текущий месяц</option>
+              <option value="quarter">Текущий квартал</option>
+              <option value="prev-quarter">Прошлый квартал</option>
+              <option value="year">Текущий год</option>
+              <option value="prev-year">Прошлый год</option>
+              <option value="upcoming">Будущие</option>
+              <option value="past">Прошедшие</option>
+              <option value="custom">Свой диапазон</option>
+            </select>
+            <select id="date-column-filter" class="input input-select input-aux"
+                    title="Из какого столбца брать даты для фильтра периода">
+              <option value="">— не выбран —</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="toolbar-group toolbar-group-dates hidden" id="custom-date-range">
+          <label class="field-label" for="date-from">С даты</label>
+          <input type="date" id="date-from" class="input input-date">
+          <label class="field-label" for="date-to">По дату</label>
+          <input type="date" id="date-to" class="input input-date">
+        </div>
+
+        <div class="toolbar-group toolbar-group-right">
+          <button id="reset-filters-btn" class="btn btn-ghost">Сбросить фильтры</button>
+        </div>
+      </div>
+
+      <div class="toolbar toolbar-secondary">
+        <div class="toolbar-group">
+          <span class="stats" id="stats">Показано: 0 из 0</span>
+        </div>
+        <div class="toolbar-group toolbar-view">
+          <button id="autofit-btn" class="btn btn-ghost btn-small" title="Подобрать ширину столбцов по содержимому">Автоширина</button>
+          <button id="group-btn" class="btn btn-ghost btn-small" title="Сгруппировать мероприятия по месяцам">По месяцам</button>
+          <button id="density-btn" class="btn btn-ghost btn-small" title="Компактный вид таблицы">Компактно</button>
+          <button id="fullscreen-btn" class="btn btn-ghost btn-small" title="Таблица на весь экран">На весь экран</button>
+          <button id="print-btn" class="btn btn-ghost btn-small" title="Распечатать таблицу">Печать</button>
+          <button id="koc-btn" class="btn-secret" title="…" aria-label="…">•</button>
+        </div>
+        <div class="flex-spacer"></div>
+        <div class="toolbar-group auth-only hidden" id="bulk-actions">
+          <span class="field-label" style="margin:0;">Для выбранных:</span>
+          <select id="bulk-column" class="input input-select input-compact">
+            <option value="">— столбец —</option>
+          </select>
+          <input type="text" id="bulk-value" class="input input-compact" placeholder="Новое значение">
+          <button id="bulk-apply-btn" class="btn btn-secondary btn-small">Применить</button>
+          <button id="bulk-delete-btn" class="btn btn-danger btn-small">Удалить выбранные</button>
+        </div>
+        <div class="toolbar-group auth-only hidden">
+          <button id="add-row-btn" class="btn btn-primary">+ Добавить строку</button>
+          <button id="fill-row-btn" class="btn btn-secondary" title="Заполнить последнюю строку по полям">Заполнить строку</button>
+          <button id="add-col-btn" class="btn btn-secondary">+ Добавить столбец</button>
+        </div>
+      </div>
+
+      <!-- Сводка по таблице -->
+      <div class="summary" id="summary"></div>
+
+      <!-- Статистика и действия по выделенным ячейкам -->
+      <div class="selection-bar hidden" id="selection-bar">
+        <span class="selection-info" id="selection-info"></span>
+        <input type="text" id="selection-fill-value" class="input input-compact auth-only hidden" placeholder="Значение для выделенных ячеек">
+        <button id="selection-fill-btn" class="btn btn-secondary btn-small auth-only hidden">Заполнить</button>
+        <button id="selection-clear-btn" class="btn btn-danger btn-small auth-only hidden">Очистить</button>
+      </div>
+    </section>
+
+    <!-- Таблица -->
+    <section class="table-card">
+      <div class="table-wrapper" id="table-wrapper">
+        <table id="grid" class="data-grid">
+          <thead id="grid-head"></thead>
+          <tbody id="grid-body"></tbody>
+        </table>
+      </div>
+      <div class="table-footer">
+        <button id="fullscreen-exit-btn" class="btn btn-secondary btn-small hidden">Выйти из полноэкранного режима</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>© Администрация города Лангепас</span>
+      <span class="footer-muted">Единая таблица мероприятий</span>
+    </div>
+  </footer>
+
+  <!-- Модальное окно входа -->
+  <div id="login-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="login-title">
+    <div class="modal-backdrop" id="login-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="login-title">Вход для редактирования</h2>
+        <button class="modal-close" id="login-close" aria-label="Закрыть">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">Просмотр доступен всем. Для внесения изменений войдите под выданным логином и паролем.</p>
+        <label class="field-label" for="login-user">Логин</label>
+        <input type="text" id="login-user" class="input" placeholder="Введите логин" autocomplete="username">
+        <label class="field-label" for="login-pass">Пароль</label>
+        <input type="password" id="login-pass" class="input" placeholder="Введите пароль" autocomplete="current-password">
+        <p id="login-err" class="err"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="login-cancel" class="btn btn-secondary">Отмена</button>
+        <button id="login-submit" class="btn btn-primary">Войти</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Управление доступом -->
+  <div id="users-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="users-title">
+    <div class="modal-backdrop" id="users-backdrop"></div>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="users-title">Доступ к редактированию</h2>
+        <button class="modal-close" id="users-close" aria-label="Закрыть">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">Просмотр открыт всем. Редактировать могут только учётные записи, созданные здесь.</p>
+
+        <div class="users-create">
+          <div class="users-create-row">
+            <div class="users-field">
+              <label class="field-label" for="new-user-name">Логин</label>
+              <input type="text" id="new-user-name" class="input" placeholder="ivanov" autocomplete="off">
+            </div>
+            <div class="users-field">
+              <label class="field-label" for="new-user-pass">Пароль</label>
+              <input type="text" id="new-user-pass" class="input" placeholder="минимум 4 символа" autocomplete="off">
+            </div>
+            <div class="users-field users-field-role">
+              <label class="field-label" for="new-user-role">Роль</label>
+              <select id="new-user-role" class="input input-select">
+                <option value="editor">Редактор</option>
+                <option value="viewer">Только чтение</option>
+                <option value="admin">Администратор</option>
+              </select>
+            </div>
+            <button id="new-user-add" class="btn btn-primary">Создать</button>
+          </div>
+          <p id="users-create-err" class="err"></p>
+        </div>
+
+        <div class="users-list-head">
+          <span>Учётные записи</span>
+          <span id="users-count" class="users-count"></span>
+        </div>
+        <div id="users-list" class="users-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="users-done" class="btn btn-secondary">Готово</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- История изменений: боковая панель, таблица остаётся видимой -->
+  <aside id="history-panel" class="history-panel hidden" aria-label="История изменений">
+    <div class="history-head">
+      <div class="history-head-top">
+        <h2 id="history-title">История изменений</h2>
+        <button class="modal-close" id="history-close" aria-label="Закрыть">×</button>
+      </div>
+      <div class="history-toolbar">
+        <label class="history-filter">
+          <input type="checkbox" id="history-mine">
+          <span>Только мои</span>
+        </label>
+        <button id="history-refresh" class="btn btn-secondary btn-small">Обновить</button>
+      </div>
+      <p class="history-hint">Нажмите на запись — ячейка подсветится в таблице цветом автора.</p>
+    </div>
+    <div id="history-list" class="history-list"></div>
+  </aside>
+
+  <!-- Подпись автора у подсвеченной ячейки -->
+  <div id="history-badge" class="history-badge hidden"></div>
+
+  <!-- Форма заполнения строки -->
+  <div id="row-form-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="row-form-title">
+    <div class="modal-backdrop" id="row-form-backdrop"></div>
+    <div class="modal-card row-form-card">
+      <div class="modal-header">
+        <h2 id="row-form-title">Заполнить строку</h2>
+        <button class="modal-close" id="row-form-close" aria-label="Закрыть">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint" id="row-form-hint">Все поля сразу — не нужно кликать по каждой ячейке.</p>
+        <div id="row-form-fields" class="row-form-fields"></div>
+        <p id="row-form-err" class="err"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="row-form-cancel" class="btn btn-secondary">Отмена</button>
+        <button id="row-form-submit" class="btn btn-primary">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Окно вставки гиперссылки -->
+  <div id="link-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="link-title">
+    <div class="modal-backdrop" id="link-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="link-title">Гиперссылка в ячейке</h2>
+        <button class="modal-close" id="link-close" aria-label="Закрыть">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint" id="link-target-hint">Ссылка будет вставлена в выделенную ячейку.</p>
+        <label class="field-label" for="link-url">Адрес (URL)</label>
+        <input type="url" id="link-url" class="input" placeholder="https://example.com" autocomplete="off">
+        <label class="field-label" for="link-label">Текст ссылки <span class="label-optional">(необязательно)</span></label>
+        <input type="text" id="link-label" class="input" placeholder="Оставьте пустым — покажется адрес">
+        <label class="link-check">
+          <input type="checkbox" id="link-show-url">
+          <span>Показывать адрес рядом с текстом</span>
+        </label>
+        <p id="link-err" class="err"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="link-remove" class="btn btn-danger hidden">Убрать ссылку</button>
+        <button id="link-cancel" class="btn btn-secondary">Отмена</button>
+        <button id="link-submit" class="btn btn-primary">Вставить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Контекстное меню ячейки -->
+  <div id="cell-menu" class="cell-menu hidden" role="menu"></div>
+
+  <!-- Пасхалка -->
+  <div id="koc-overlay" class="koc-overlay hidden" aria-hidden="true">
+    <div id="koc-flash" class="koc-flash"></div>
+    <div class="koc-content">
+      <div id="koc-text" class="koc-text">КОБИЛДЖОН</div>
+    </div>
+    <div id="koc-emojis" class="koc-emojis"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

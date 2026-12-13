@@ -1,0 +1,20 @@
+# зависимости
+node_modules/
+
+# база данных и её временные файлы
+*.sqlite
+*.sqlite.tmp
+*.db
+data/
+
+# секреты
+.env
+.env.local
+
+# логи
+*.log
+server.log
+
+# служебное ОС
+.DS_Store
+Thumbs.db
