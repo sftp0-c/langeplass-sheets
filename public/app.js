@@ -624,6 +624,13 @@
       return;
     }
 
+    // ВАЖНО: снимок «до» — до любых изменений, иначе отмена вернёт уже новое значение
+    const prevStyles = refs.map((ref) => {
+      const row = rows.find((r) => r.id === ref.rowId);
+      const cell = row && (row.cells || []).find((c) => c.column_id === ref.columnId);
+      return { ref, style: { ...((cell && cell.style) || {}) } };
+    });
+
     // сохраняем локально
     refs.forEach((ref) => {
       const row = rows.find((r) => r.id === ref.rowId);
@@ -651,6 +658,50 @@
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ cells: refs, style: patch }),
       });
+
+      // снимок «после» для повтора
+      const nextStyles = refs.map((ref) => {
+        const row = rows.find((r) => r.id === ref.rowId);
+        const cell = row && (row.cells || []).find((c) => c.column_id === ref.columnId);
+        return { ref, style: { ...((cell && cell.style) || {}) } };
+      });
+
+      const restore = async (list) => {
+        // приводим каждый стиль к полному набору ключей, чтобы null сбросил лишнее
+        const keys = ['bold', 'italic', 'underline', 'size', 'color', 'bg', 'align', 'textMode'];
+        for (const item of list) {
+          const full = {};
+          for (const k of keys) full[k] = item.style && item.style[k] != null ? item.style[k] : null;
+          const rr = await apiFetch(API + '/api/cell-styles', {
+            method: 'PUT',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ cells: [item.ref], style: full }),
+          });
+          if (rr.ok) {
+            const row = rows.find((r) => r.id === item.ref.rowId);
+            if (row) {
+              let cell = (row.cells || []).find((c) => c.column_id === item.ref.columnId);
+              if (!cell) { cell = { id: null, column_id: item.ref.columnId, value: '', style: null }; row.cells.push(cell); }
+              const cleaned = {};
+              for (const k of keys) if (item.style && item.style[k] != null) cleaned[k] = item.style[k];
+              cell.style = cleaned;
+            }
+          }
+        }
+        const MANAGED = ['fontWeight', 'fontStyle', 'textDecoration', 'fontSize', 'color',
+          'background', 'textAlign', 'overflow', 'whiteSpace', 'textOverflow'];
+        refs.forEach((ref) => {
+          const td = gridBody.querySelector(`td[data-row-id="${ref.rowId}"][data-col-id="${ref.columnId}"]`);
+          if (!td) return;
+          // сбрасываем только управляемые свойства — высоту строки не трогаем
+          MANAGED.forEach((k) => { td.style[k] = ''; });
+          const row = rows.find((r) => r.id === ref.rowId);
+          const cell = row && (row.cells || []).find((c) => c.column_id === ref.columnId);
+          applyCellStyle(td, cell && cell.style);
+        });
+      };
+
+      pushCommand('оформление ячеек', () => restore(prevStyles), () => restore(nextStyles));
     } catch (err) {
       showToast('Не удалось сохранить оформление', 'error');
     }
@@ -1380,21 +1431,48 @@
   }
 
   function autofitColumn(col) {
+    const before = { ...colWidths };
     colWidths[col.id] = autoWidthForColumn(col);
     saveWidths(colWidths);
     renderHead();
     updateGridMinWidth();
-    showToast(`Ширина столбца «${col.name}» подобрана`, 'success');
+
+    const applyWidths = (map) => {
+      colWidths = { ...map };
+      saveWidths(colWidths);
+      renderHead();
+      updateGridMinWidth();
+      renderBody();
+    };
+    pushCommand('автоширина столбца «' + col.name + '»',
+      () => applyWidths(before),
+      () => applyWidths({ ...before, [col.id]: autoWidthForColumn(col) }));
+
+    showToast(`Ширина столбца «${col.name}» подобрана — Ctrl+Z чтобы отменить`, 'success');
   }
 
   function autofitAllColumns() {
+    const before = { ...colWidths };
     const widths = {};
     for (const col of columns) widths[col.id] = autoWidthForColumn(col);
     colWidths = { ...colWidths, ...widths };
     saveWidths(colWidths);
     renderHead();
     updateGridMinWidth();
-    showToast('Ширина столбцов подобрана по содержимому', 'success');
+    renderBody();
+
+    const applyWidths = (map) => {
+      colWidths = { ...map };
+      saveWidths(colWidths);
+      renderHead();
+      updateGridMinWidth();
+      renderBody();
+    };
+    pushCommand('автоширина столбцов',
+      () => applyWidths(before),
+      () => applyWidths({ ...before, ...widths }));
+
+    showToast('Ширина столбцов подобрана — Ctrl+Z чтобы отменить', 'success');
   }
 
 
@@ -1836,6 +1914,7 @@
     e.stopPropagation();
     const startX = e.clientX;
     const startWidth = th.getBoundingClientRect().width;
+    const prevWidth = colWidths[colId] || startWidth;
     const handle = e.target;
     handle.classList.add('active');
 
@@ -1851,6 +1930,17 @@
       document.removeEventListener('mouseup', onUp);
       saveWidths(colWidths);
       updateGridMinWidth();
+      const newWidth = colWidths[colId];
+      if (Math.abs((newWidth || 0) - prevWidth) > 1) {
+        const applyWidth = (w) => {
+          if (w == null) delete colWidths[colId];
+          else colWidths[colId] = w;
+          saveWidths(colWidths);
+          renderHead();
+          updateGridMinWidth();
+        };
+        pushCommand('ширина столбца', () => applyWidth(prevWidth), () => applyWidth(newWidth));
+      }
     }
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
@@ -1861,6 +1951,7 @@
     e.stopPropagation();
     const startY = e.clientY;
     const startHeight = tr.getBoundingClientRect().height;
+    const prevHeight = rowHeights[rowId] || null;
     const handle = e.target;
     handle.classList.add('active');
 
@@ -1874,6 +1965,16 @@
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       saveHeights(rowHeights);
+      const newHeight = rowHeights[rowId];
+      if (newHeight && newHeight !== prevHeight) {
+        const applyHeight = (h) => {
+          if (h == null) delete rowHeights[rowId];
+          else rowHeights[rowId] = h;
+          saveHeights(rowHeights);
+          renderBody();
+        };
+        pushCommand('высота строки', () => applyHeight(prevHeight), () => applyHeight(newHeight));
+      }
     }
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
@@ -2531,6 +2632,12 @@
     redoStack = [];
   }
 
+  // Универсальная отменяемая команда: действия, не связанные с правкой ячеек
+  // (автоширина, ресайз, объединение, форматирование), кладём в общий стек Ctrl+Z.
+  function pushCommand(label, undoFn, redoFn) {
+    pushHistory({ type: 'command', label, undo: undoFn, redo: redoFn });
+  }
+
   async function applyCellValue(rowId, columnId, value) {
     setCellLocal(rowId, columnId, value);
     const td = gridBody.querySelector(`td[data-row-id="${rowId}"][data-col-id="${columnId}"]`);
@@ -2549,6 +2656,12 @@
   }
 
   async function applyHistoryEntry(entry, key) {
+    if (entry.type === 'command') {
+      const fn = key === 'before' ? entry.undo : entry.redo;
+      if (typeof fn === 'function') await fn();
+      return;
+    }
+
     if (entry.type === 'row-delete') {
       if (key === 'before') {
         // «до» = строка существовала -> восстанавливаем
@@ -2586,7 +2699,7 @@
     const entry = undoStack.pop();
     await applyHistoryEntry(entry, 'before');
     redoStack.push(entry);
-    showToast('Действие отменено');
+    showToast(entry.label ? 'Отменено: ' + entry.label : 'Действие отменено');
   }
 
   async function redo() {
@@ -2597,7 +2710,7 @@
     const entry = redoStack.pop();
     await applyHistoryEntry(entry, 'after');
     undoStack.push(entry);
-    showToast('Действие повторено');
+    showToast(entry.label ? 'Повторено: ' + entry.label : 'Действие повторено');
   }
 
   async function persistCellChanges(changes) {
@@ -5052,9 +5165,37 @@
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось объединить');
-      merges.push({ id: data.id, row_id: rowId, column_from: data.columnFrom, column_to: data.columnTo });
+      const saved = { id: data.id, row_id: rowId, column_from: data.columnFrom, column_to: data.columnTo };
+      merges.push(saved);
       renderBody();
-      showToast('Ячейки объединены', 'success');
+
+      const doMerge = async () => {
+        const rr = await apiFetch(API + '/api/sheets/' + sheet.id + '/merge', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ rowId, columnFrom: colFrom, columnTo: colTo }),
+        });
+        const dd = await rr.json().catch(() => ({}));
+        if (!rr.ok) { showToast(dd.error || 'Не удалось объединить', 'error'); return; }
+        if (!merges.some((m) => m.id === dd.id)) {
+          merges.push({ id: dd.id, row_id: rowId, column_from: dd.columnFrom, column_to: dd.columnTo });
+        }
+        renderBody();
+      };
+      const doUnmerge = async () => {
+        const rr = await apiFetch(API + '/api/sheets/' + sheet.id + '/unmerge', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ rowId, columnId: colFrom }),
+        });
+        const dd = await rr.json().catch(() => ({}));
+        if (!rr.ok) { showToast(dd.error || 'Не удалось разъединить', 'error'); return; }
+        merges = merges.filter((m) => m.row_id !== rowId
+          || !(m.column_from <= colTo && m.column_to >= colFrom));
+        renderBody();
+      };
+      pushCommand('объединение ячеек', doUnmerge, doMerge);
+      showToast('Ячейки объединены — Ctrl+Z чтобы отменить', 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -5074,10 +5215,37 @@
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось разъединить');
-      merges = merges.filter((m) => !(m.row_id === rowId && m.column_from === colId
-        || (m.row_id === rowId && m.column_to === colId)));
+      // запомним, что было объединено, чтобы можно было вернуть
+      const removed = merges.filter((m) => m.row_id === rowId
+        && m.column_from <= colId && m.column_to >= colId);
+      merges = merges.filter((m) => !removed.includes(m));
       await loadSheet(sheet.id);
-      showToast('Ячейки разъединены', 'success');
+
+      const redoMerge = async () => {
+        for (const m of removed) {
+          const rr = await apiFetch(API + '/api/sheets/' + sheet.id + '/merge', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ rowId: m.row_id, columnFrom: m.column_from, columnTo: m.column_to }),
+          });
+          const dd = await rr.json().catch(() => ({}));
+          if (rr.ok) merges.push({ id: dd.id, row_id: rowId, column_from: dd.columnFrom, column_to: dd.columnTo });
+        }
+        renderBody();
+      };
+      const undoMerge = async () => {
+        for (const m of removed) {
+          await apiFetch(API + '/api/sheets/' + sheet.id + '/unmerge', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ rowId: m.row_id, columnId: m.column_from }),
+          });
+        }
+        merges = merges.filter((m) => !removed.some((r0) => r0.column_from === m.column_from && r0.row_id === m.row_id));
+        renderBody();
+      };
+      pushCommand('разъединение ячеек', redoMerge, undoMerge);
+      showToast('Ячейки разъединены — Ctrl+Z чтобы отменить', 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }
