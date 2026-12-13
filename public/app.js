@@ -2299,6 +2299,7 @@
         await syncWeekdayForRow(rowId, newValue);
       }
       renderSummary();
+      reflowRowsIfNeeded();
       pushHistory({
         type: 'cells',
         changes: [{ rowId, columnId, before: original, after: newValue }],
@@ -2310,6 +2311,17 @@
       if (!silent) showToast(err.message || 'Ошибка сохранения', 'error');
       flushPendingReload();
     }
+  }
+
+  // Когда включена группировка по месяцам или сортировка, изменение значения
+  // меняет порядок строк. Просто перерисовать ячейку недостаточно —
+  // нужно перестроить тело таблицы, иначе строка остаётся в старой группе.
+  function reflowRowsIfNeeded() {
+    if (!groupByMonth && !sortState.columnId) return;
+    // список месяцев в фильтре тоже зависит от данных
+    renderMonthFilterOptions();
+    renderBody();
+    updateStats();
   }
 
   async function syncWeekdayForRow(rowId, dateRaw) {
@@ -2553,6 +2565,7 @@
     }
     refreshComputedDisplays();
     renderSummary();
+    reflowRowsIfNeeded();
   }
 
   async function undo() {
