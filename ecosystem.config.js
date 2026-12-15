@@ -2,7 +2,7 @@ module.exports = {
   apps: [
     {
       name: 'sheets',
-      script: 'server.js',
+      script: 'dist/server/index.js',
       cwd: __dirname,
       instances: 1,          // ВАЖНО: ровно один процесс.
       exec_mode: 'fork',     // sql.js держит базу в памяти — два процесса затрут друг друга.
@@ -13,7 +13,6 @@ module.exports = {
       env: {
         NODE_ENV: 'production',
       },
-      // .env подхватывается автоматически, если лежит рядом
       env_file: '.env',
       out_file: 'logs/out.log',
       error_file: 'logs/error.log',

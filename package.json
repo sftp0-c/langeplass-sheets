@@ -1,15 +1,19 @@
 {
   "name": "langeplass-sheets",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Единый план мероприятий — локальный клон Google Таблиц на Node.js + SQLite",
-  "main": "server.js",
+  "description": "Единый план мероприятий — локальный клон Google Таблиц на TypeScript + Express + SQLite",
+  "main": "dist/server/index.js",
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "start": "node server.js",
-    "dev": "node server.js"
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:client": "esbuild src/client/app.ts --bundle --format=iife --target=es2020 --charset=utf8 --outfile=public/app.js",
+    "build": "npm run typecheck && npm run build:server && npm run build:client",
+    "start": "node dist/server/index.js",
+    "dev": "npm run build && node dist/server/index.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -18,5 +22,14 @@
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
     "sql.js": "^1.10.0"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^25.6.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
   }
 }

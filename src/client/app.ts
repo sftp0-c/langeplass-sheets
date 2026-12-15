@@ -1,15 +1,51 @@
-(() => {
-  'use strict';
+import type {
+  CellMerge,
+  CellRecord,
+  CellStyle,
+  ColumnKind,
+  ColumnRecord,
+  HistoryEntry,
+  RowRecord,
+  SheetSummary,
+  UserInfo,
+} from '../shared/types';
+import {
+  MONTHS_RU,
+  buildTimeRangeValue,
+  columnKindByName,
+  formatDateDisplay,
+  formatSingleClock,
+  fromIsoDate,
+  isMediaChecked,
+  normalizeColumnKey,
+  normalizeColumnName,
+  normalizeText,
+  normalizeTimeValue,
+  parseDateValue,
+  parseTimeRangeParts,
+  toIsoDate,
+  weekdayFromDate,
+} from '../shared/date-time';
+import { colLetterToIndex, safeEvaluateArithmetic } from './formula';
 
-  // Базовый путь API. Приложение может отдаваться как с корня (/),
-  // так и из подкаталога (например, /lpctl/). Определяем по адресу страницы,
-  // иначе запросы к /api/* уйдут мимо приложения и вернут 404.
+  interface CellRef { rowId: number; columnId: number; }
+  interface CellSelectionState { anchorRowId: number; anchorColId: number; focusRowId: number; focusColId: number; }
+  interface DragSelectState { startX: number; startY: number; moved: boolean; wasFocused: boolean; shift: boolean; }
+  interface FillDragState { r1: number; r2: number; c1: number; c2: number; targetRow: number; visible: RowRecord[]; startY: number; }
+  interface ActiveEditState { td: HTMLTableCellElement; rowId: number; columnId: number; original: string; kind: ColumnKind; input?: any; }
+  interface InlineLinkSession { input: HTMLInputElement; start: number; end: number; }
+  interface ValueFilterItem { columnId: number; value: string; label: string; }
+  interface RowFormFieldItem { colId: number; kind: ColumnKind; input: any; name: string; }
+  interface CellChange { rowId: number; columnId: number; before: string; after: string; }
+  type HistoryGroupItem =
+    | { type: 'single'; entry: HistoryEntry }
+    | { type: 'group'; username: string; firstTs: number; lastTs: number; items: HistoryEntry[] };
+
   const API = (() => {
     const path = window.location.pathname || '/';
     let base = path;
-    // если в последнем сегменте есть точка — это файл, отбрасываем его
     if (/\/[^/]*\.[^/]*$/.test(base)) base = base.replace(/\/[^/]*$/, '');
-    base = base.replace(/\/+$/, ''); // убираем хвостовые слэши
+    base = base.replace(/\/+$/, '');
     return base;
   })();
   const MAX_COLUMNS = 20;
@@ -32,36 +68,31 @@
 
   // ---------- State ----------
   let token = localStorage.getItem(STORAGE_TOKEN_KEY) || '';
-  let currentUser = null;
+  let currentUser: UserInfo | null = null;
   try { currentUser = JSON.parse(localStorage.getItem(STORAGE_USER_KEY) || 'null'); } catch { currentUser = null; }
 
-  let sheet = null; // {id, name, columns, rows}
-  let columns = [];
-  let rows = []; // [{id, order_index, cells:[{id,column_id,value}]}]
-  let merges = []; // [{id, row_id, column_from, column_to}]
-  let activeSheetId = null;
-  let sortState = { columnId: null, dir: 'asc' }; // dir: asc|desc
-  let selectedRowIds = new Set();
-  let focusedCell = null; // { rowId, columnId } — текущая ячейка для навигации с клавиатуры
-  let cellSelection = null; // { anchorRowId, anchorColId, focusRowId, focusColId } — диапазон выделения
-  let dragSelect = null; // состояние протягивания мышью
+  let sheet: SheetSummary | null = null;
+  let columns: ColumnRecord[] = [];
+  let rows: RowRecord[] = [];
+  let merges: CellMerge[] = [];
+  let activeSheetId: number | null = null;
+  let sortState: { columnId: number | null; dir: 'asc' | 'desc' } = { columnId: null, dir: 'asc' };
+  let selectedRowIds = new Set<number>();
+  let focusedCell: CellRef | null = null; // { rowId, columnId } — текущая ячейка для навигации с клавиатуры
+  let cellSelection: CellSelectionState | null = null; // { anchorRowId, anchorColId, focusRowId, focusColId } — диапазон выделения
+  let dragSelect: DragSelectState | null = null; // состояние протягивания мышью
 
   // история изменений (Ctrl+Z / Ctrl+Y)
-  let undoStack = [];
-  let redoStack = [];
+  let undoStack: any[] = [];
+  let redoStack: any[] = [];
   const HISTORY_LIMIT = 100;
 
   // вид таблицы
   let compactMode = localStorage.getItem('sheets_compact') === '1';
   let groupByMonth = localStorage.getItem('sheets_group_month') === '1';
-  let collapsedGroups = new Set();
+  let collapsedGroups = new Set<string>();
   let internalClipboard = '';
-  let measureCtx = null;
-
-  const MONTHS_RU = [
-    'Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
-    'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь',
-  ];
+  let measureCtx: CanvasRenderingContext2D | null = null;
 
   function pluralRu(n, one, few, many) {
     const m10 = n % 10;
@@ -72,15 +103,15 @@
   }
 
   // ---------- Elements ----------
-  const el = (id) => document.getElementById(id);
+  const el = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
   const loginModal = el('login-modal');
   const loginOpenBtn = el('login-open-btn');
   const loginCloseBtn = el('login-close');
   const loginCancelBtn = el('login-cancel');
   const loginBackdrop = el('login-backdrop');
-  const loginSubmitBtn = el('login-submit');
-  const loginUser = el('login-user');
-  const loginPass = el('login-pass');
+  const loginSubmitBtn = el<HTMLButtonElement>('login-submit');
+  const loginUser = el<HTMLInputElement>('login-user');
+  const loginPass = el<HTMLInputElement>('login-pass');
   const loginErr = el('login-err');
   const logoutBtn = el('logout-btn');
   const userBadge = el('user-badge');
@@ -96,10 +127,10 @@
   const usersDoneBtn = el('users-done');
   const usersListEl = el('users-list');
   const usersCountEl = el('users-count');
-  const newUserName = el('new-user-name');
-  const newUserPass = el('new-user-pass');
-  const newUserRole = el('new-user-role');
-  const newUserAddBtn = el('new-user-add');
+  const newUserName = el<HTMLInputElement>('new-user-name');
+  const newUserPass = el<HTMLInputElement>('new-user-pass');
+  const newUserRole = el<HTMLSelectElement>('new-user-role');
+  const newUserAddBtn = el<HTMLButtonElement>('new-user-add');
   const usersCreateErr = el('users-create-err');
 
   // история изменений
@@ -107,7 +138,7 @@
   const historyPanel = el('history-panel');
   const historyCloseBtn = el('history-close');
   const historyListEl = el('history-list');
-  const historyMine = el('history-mine');
+  const historyMine = el<HTMLInputElement>('history-mine');
   const historyRefreshBtn = el('history-refresh');
   const historyBadge = el('history-badge');
 
@@ -116,25 +147,25 @@
   const rowFormBackdrop = el('row-form-backdrop');
   const rowFormCloseBtn = el('row-form-close');
   const rowFormCancelBtn = el('row-form-cancel');
-  const rowFormSubmitBtn = el('row-form-submit');
+  const rowFormSubmitBtn = el<HTMLButtonElement>('row-form-submit');
   const rowFormFields = el('row-form-fields');
   const rowFormErr = el('row-form-err');
   const rowFormHint = el('row-form-hint');
   const fillRowBtn = el('fill-row-btn');
 
-  const searchInput = el('search-input');
-  const dateColumnFilter = el('date-column-filter');
-  const datePresetFilter = el('date-preset-filter');
+  const searchInput = el<HTMLInputElement>('search-input');
+  const dateColumnFilter = el<HTMLSelectElement>('date-column-filter');
+  const datePresetFilter = el<HTMLSelectElement>('date-preset-filter');
   const customDateRange = el('custom-date-range');
-  const dateFrom = el('date-from');
-  const dateTo = el('date-to');
+  const dateFrom = el<HTMLInputElement>('date-from');
+  const dateTo = el<HTMLInputElement>('date-to');
   const resetFiltersBtn = el('reset-filters-btn');
   const statsEl = el('stats');
   const summaryEl = el('summary');
 
   const selectionBar = el('selection-bar');
   const selectionInfo = el('selection-info');
-  const selectionFillValue = el('selection-fill-value');
+  const selectionFillValue = el<HTMLInputElement>('selection-fill-value');
   const selectionFillBtn = el('selection-fill-btn');
   const selectionClearBtn = el('selection-clear-btn');
   const autofitBtn = el('autofit-btn');
@@ -146,19 +177,20 @@
   const addRowBtn = el('add-row-btn');
   const addColBtn = el('add-col-btn');
   const exportCsvBtn = el('export-csv-btn');
-  const exportXlsxBtn = el('export-xlsx-btn');
+  const exportXlsxBtn = el<HTMLButtonElement>('export-xlsx-btn');
+  const importXlsxBtn = el('import-xlsx-btn');
   const importCsvBtn = el('import-csv-btn');
-  const importFile = el('import-file');
+  const importFile = el<HTMLInputElement>('import-file');
+  const importXlsxFile = el<HTMLInputElement>('import-xlsx-file');
   const insertLinkBtn = el('insert-link-btn');
 
-  const bulkColumn = el('bulk-column');
-  const bulkValue = el('bulk-value');
+  const bulkColumn = el<HTMLSelectElement>('bulk-column');
+  const bulkValue = el<HTMLInputElement>('bulk-value');
   const bulkApplyBtn = el('bulk-apply-btn');
   const bulkDeleteBtn = el('bulk-delete-btn');
 
   const gridHead = el('grid-head');
   const gridBody = el('grid-body');
-  const toastEl = el('toast');
 
   // окно гиперссылки
   const linkModal = el('link-modal');
@@ -167,9 +199,9 @@
   const linkCancelBtn = el('link-cancel');
   const linkSubmitBtn = el('link-submit');
   const linkRemoveBtn = el('link-remove');
-  const linkUrl = el('link-url');
-  const linkLabel = el('link-label');
-  const linkShowUrl = el('link-show-url');
+  const linkUrl = el<HTMLInputElement>('link-url');
+  const linkLabel = el<HTMLInputElement>('link-label');
+  const linkShowUrl = el<HTMLInputElement>('link-show-url');
   const linkErr = el('link-err');
   const linkTargetHint = el('link-target-hint');
 
@@ -177,12 +209,9 @@
   const cellMenu = el('cell-menu');
 
   // ---------- Utils ----------
-  function showToast(message, type = '') {
-    toastEl.textContent = message;
-    toastEl.className = 'toast ' + (type || '');
-    toastEl.classList.remove('hidden');
-    clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => toastEl.classList.add('hidden'), 2600);
+
+  function errMsg(err: unknown, fallback = 'Ошибка'): string {
+    return err instanceof Error && err.message ? err.message : fallback;
   }
 
   function escapeHtml(str) {
@@ -257,101 +286,21 @@
     }
   }
 
-  function apiFetch(url, options = {}) {
+  function apiFetch(url: string, options: RequestInit = {}) {
     // всегда передаём id вкладки, чтобы сервер не будил её её же правками
-    const headers = { ...(options.headers || {}), 'X-Client-Id': CLIENT_ID };
+    const headers: Record<string, string> = { ...(options.headers as Record<string, string> || {}), 'X-Client-Id': CLIENT_ID };
     return fetch(url, { ...options, headers });
   }
 
-  function normalizeText(v) {
-    return String(v ?? '').toLowerCase().trim();
+  function columnKind(col: ColumnRecord | null | undefined) {
+    return columnKindByName(col && col.name);
   }
 
-  function parseDateValue(raw) {
-    if (!raw) return null;
-    const s = String(raw).trim();
-    // DD.MM.YYYY or DD.MM.YY
-    let m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
-    if (m) {
-      const d = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
-      if (!isNaN(d.getTime())) return d;
-    }
-    m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2})$/);
-    if (m) {
-      const year = Number(m[3]) + 2000;
-      const d = new Date(year, Number(m[2]) - 1, Number(m[1]));
-      if (!isNaN(d.getTime())) return d;
-    }
-    // YYYY-MM-DD
-    m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (m) {
-      const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-      if (!isNaN(d.getTime())) return d;
-    }
-    // DD/MM/YYYY
-    m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    if (m) {
-      const d = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
-      if (!isNaN(d.getTime())) return d;
-    }
-    return null;
+  function normalizeTimeForInput(raw: unknown): string {
+    return normalizeTimeValue(raw);
   }
 
-  const WEEKDAYS_RU = [
-    'Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'
-  ];
-
-  // тип столбца по названию
-  function columnKind(col) {
-    const n = normalizeText(col && col.name);
-    if (!n) return 'text';
-    if (n.includes('день недели')) return 'weekday';
-    if (n.includes('дата')) return 'date';
-    if (n.includes('время')) return 'time';
-    if (n.includes('ссылка')) return 'link';
-    return 'text';
-  }
-
-  function weekdayFromDate(raw) {
-    const d = parseDateValue(raw);
-    if (!d) return '';
-    return WEEKDAYS_RU[d.getDay()];
-  }
-
-  // DD.MM.YYYY для отображения
-  function formatDateDisplay(raw) {
-    const d = parseDateValue(raw);
-    if (!d) return String(raw ?? '');
-    const dd = String(d.getDate()).padStart(2, '0');
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    return `${dd}.${mm}.${d.getFullYear()}`;
-  }
-
-  // DD.MM.YYYY -> YYYY-MM-DD (для <input type="date">)
-  function toIsoDate(raw) {
-    const d = parseDateValue(raw);
-    if (!d) return '';
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }
-
-  // YYYY-MM-DD -> DD.MM.YYYY (для хранения/отображения)
-  function fromIsoDate(iso) {
-    if (!iso) return '';
-    const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    if (!m) return iso;
-    return `${m[3]}.${m[2]}.${m[1]}`;
-  }
-
-  // "9:5" / "14:30:00" -> "09:05" / "14:30" (для <input type="time">)
-  function normalizeTimeForInput(raw) {
-    const m = String(raw ?? '').trim().match(/^(\d{1,2}):(\d{1,2})/);
-    if (!m) return '';
-    const hh = Math.min(23, Number(m[1]));
-    const mm = Math.min(59, Number(m[2]));
-    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
-  }
-
-  function startOfDay(d) {
+  function startOfDay(d: Date): Date {
     return new Date(d.getFullYear(), d.getMonth(), d.getDate());
   }
 
@@ -361,13 +310,6 @@
 
   function getQuarter(date) {
     return Math.floor(date.getMonth() / 3) + 1;
-  }
-
-  function quarterRange(year, quarter) {
-    const startMonth = (quarter - 1) * 3;
-    const start = new Date(year, startMonth, 1);
-    const end = new Date(year, startMonth + 3, 0); // last day of quarter
-    return { start: startOfDay(start), end: startOfDay(end) };
   }
 
   function inRange(date, start, end) {
@@ -392,42 +334,19 @@
   function widthsKey() { return `sheet_col_widths_${sheet ? sheet.id : 'x'}`; }
   function heightsKey() { return `sheet_row_heights_${sheet ? sheet.id : 'x'}`; }
 
-  function loadWidths() {
+  function loadWidths(): Record<number, number> {
     try { return JSON.parse(localStorage.getItem(widthsKey()) || '{}'); } catch { return {}; }
   }
-  function saveWidths(map) { localStorage.setItem(widthsKey(), JSON.stringify(map)); }
-  function loadHeights() {
+  function saveWidths(map: Record<number, number>) { localStorage.setItem(widthsKey(), JSON.stringify(map)); }
+  function loadHeights(): Record<number, number> {
     try { return JSON.parse(localStorage.getItem(heightsKey()) || '{}'); } catch { return {}; }
   }
-  function saveHeights(map) { localStorage.setItem(heightsKey(), JSON.stringify(map)); }
+  function saveHeights(map: Record<number, number>) { localStorage.setItem(heightsKey(), JSON.stringify(map)); }
 
-  let colWidths = {};
-  let rowHeights = {};
+  let colWidths: Record<number, number> = {};
+  let rowHeights: Record<number, number> = {};
 
   // ---------- Formula evaluation ----------
-  function columnIndexById(colId) {
-    return columns.findIndex((c) => c.id === colId);
-  }
-  function rowIndexById(rowId) {
-    return rows.findIndex((r) => r.id === rowId);
-  }
-  function indexToColLetter(n) {
-    let s = '';
-    let num = n;
-    while (num >= 0) {
-      s = String.fromCharCode(65 + (num % 26)) + s;
-      num = Math.floor(num / 26) - 1;
-    }
-    return s;
-  }
-  function colLetterToIndex(col) {
-    let num = 0;
-    const s = col.toUpperCase();
-    for (let i = 0; i < s.length; i++) {
-      num = num * 26 + (s.charCodeAt(i) - 64);
-    }
-    return num - 1;
-  }
   function getCellValueByRef(colLetters, rowNum) {
     const cIdx = colLetterToIndex(colLetters);
     const rIdx = parseInt(rowNum, 10) - 1;
@@ -469,16 +388,11 @@
     });
 
     if (!/^[0-9+\-*/().\s,%]+$/.test(expr)) return '#ОШИБКА';
-    try {
-      // eslint-disable-next-line no-new-func
-      const result = Function('"use strict"; return (' + expr.replace(/,/g, '.') + ')')();
-      if (typeof result === 'number' && Number.isFinite(result)) {
-        return Number.isInteger(result) ? String(result) : String(Math.round(result * 1000000) / 1000000);
-      }
-      return '#ОШИБКА';
-    } catch {
-      return '#ОШИБКА';
+    const result = safeEvaluateArithmetic(expr);
+    if (result !== null && Number.isFinite(result)) {
+      return Number.isInteger(result) ? String(result) : String(Math.round(result * 1000000) / 1000000);
     }
+    return '#ОШИБКА';
   }
 
   // Поддержка гиперссылок:
@@ -487,7 +401,7 @@
   function formatTextWithLinks(value, withHighlight = false) {
     if (value == null) return '';
     let s = String(value);
-    const anchors = [];
+    const anchors: string[] = [];
 
     // на случай дублирования: «URL[текст](URL)» -> «[текст](URL)»
     s = s.replace(/^(https?:\/\/[^\s\[]+)\[([^\]]+)\]\(\1\)$/i, (_m, url, label) => `[${label}](${url})`);
@@ -620,7 +534,6 @@
     if (!canEditNow()) return;
     const refs = getSelectedCellRefs();
     if (!refs.length) {
-      showToast('Сначала выделите ячейки', 'error');
       return;
     }
 
@@ -645,7 +558,7 @@
 
     // применяем на экране без полной перерисовки
     refs.forEach((ref) => {
-      const td = gridBody.querySelector(`td[data-row-id="${ref.rowId}"][data-col-id="${ref.columnId}"]`);
+      const td = gridBody.querySelector<HTMLTableCellElement>(`td[data-row-id="${ref.rowId}"][data-col-id="${ref.columnId}"]`);
       if (!td) return;
       const row = rows.find((r) => r.id === ref.rowId);
       const cell = row && (row.cells || []).find((c) => c.column_id === ref.columnId);
@@ -670,7 +583,7 @@
         // приводим каждый стиль к полному набору ключей, чтобы null сбросил лишнее
         const keys = ['bold', 'italic', 'underline', 'size', 'color', 'bg', 'align', 'textMode'];
         for (const item of list) {
-          const full = {};
+          const full: Record<string, unknown> = {};
           for (const k of keys) full[k] = item.style && item.style[k] != null ? item.style[k] : null;
           const rr = await apiFetch(API + '/api/cell-styles', {
             method: 'PUT',
@@ -682,19 +595,19 @@
             if (row) {
               let cell = (row.cells || []).find((c) => c.column_id === item.ref.columnId);
               if (!cell) { cell = { id: null, column_id: item.ref.columnId, value: '', style: null }; row.cells.push(cell); }
-              const cleaned = {};
+              const cleaned: Record<string, unknown> = {};
               for (const k of keys) if (item.style && item.style[k] != null) cleaned[k] = item.style[k];
-              cell.style = cleaned;
+              cell.style = cleaned as CellStyle;
             }
           }
         }
         const MANAGED = ['fontWeight', 'fontStyle', 'textDecoration', 'fontSize', 'color',
           'background', 'textAlign', 'overflow', 'whiteSpace', 'textOverflow'];
         refs.forEach((ref) => {
-          const td = gridBody.querySelector(`td[data-row-id="${ref.rowId}"][data-col-id="${ref.columnId}"]`);
+          const td = gridBody.querySelector<HTMLTableCellElement>(`td[data-row-id="${ref.rowId}"][data-col-id="${ref.columnId}"]`);
           if (!td) return;
           // сбрасываем только управляемые свойства — высоту строки не трогаем
-          MANAGED.forEach((k) => { td.style[k] = ''; });
+          MANAGED.forEach((k) => { (td.style as unknown as Record<string, string>)[k] = ''; });
           const row = rows.find((r) => r.id === ref.rowId);
           const cell = row && (row.cells || []).find((c) => c.column_id === ref.columnId);
           applyCellStyle(td, cell && cell.style);
@@ -703,7 +616,6 @@
 
       pushCommand('оформление ячеек', () => restore(prevStyles), () => restore(nextStyles));
     } catch (err) {
-      showToast('Не удалось сохранить оформление', 'error');
     }
   }
 
@@ -719,10 +631,12 @@
       return parseDateValue(raw) ? highlightText(formatDateDisplay(raw)) : renderCellValue(raw);
     }
     if (kind === 'time') {
-      const s = String(raw ?? '').trim();
-      if (s && /[-–—]/.test(s)) return renderCellValue(s);
-      const t = normalizeTimeForInput(s);
+      const t = normalizeTimeForInput(raw);
       return t ? highlightText(t) : '<span class="cell-empty"></span>';
+    }
+    if (kind === 'checkbox') {
+      const checked = isMediaChecked(raw);
+      return `<div class="media-check-wrap"><input type="checkbox" class="media-checkbox" ${checked ? 'checked' : ''} ${canEditNow() ? '' : 'disabled'} aria-label="Освещать в СМИ"></div>`;
     }
     return renderCellValue(raw);
   }
@@ -752,20 +666,22 @@
     if (typeof raw === 'string' && raw.startsWith('=')) raw = evaluateFormula(raw);
     if (kind === 'date') return parseDateValue(raw) ? formatDateDisplay(raw) : String(raw ?? '');
     if (kind === 'time') {
-      const s = String(raw ?? '').trim();
-      if (s && /[-–—]/.test(s)) return s;
-      return normalizeTimeForInput(s) || '';
+      return normalizeTimeForInput(raw) || '';
+    }
+    if (kind === 'checkbox') {
+      return isMediaChecked(raw) ? 'Да' : '';
     }
     return String(raw ?? '');
   }
 
   function selectionBounds() {
-    if (!cellSelection) return null;
+    const sel = cellSelection;
+    if (!sel) return null;
     const visible = getVisibleRows();
-    const r1 = visible.findIndex((r) => r.id === cellSelection.anchorRowId);
-    const r2 = visible.findIndex((r) => r.id === cellSelection.focusRowId);
-    const c1 = columns.findIndex((c) => c.id === cellSelection.anchorColId);
-    const c2 = columns.findIndex((c) => c.id === cellSelection.focusColId);
+    const r1 = visible.findIndex((r) => r.id === sel.anchorRowId);
+    const r2 = visible.findIndex((r) => r.id === sel.focusRowId);
+    const c1 = columns.findIndex((c) => c.id === sel.anchorColId);
+    const c2 = columns.findIndex((c) => c.id === sel.focusColId);
     if (r1 === -1 || r2 === -1 || c1 === -1 || c2 === -1) return null;
     return {
       visible,
@@ -779,7 +695,7 @@
   function getSelectedCellRefs() {
     const b = selectionBounds();
     if (!b) return focusedCell ? [{ rowId: focusedCell.rowId, columnId: focusedCell.columnId }] : [];
-    const refs = [];
+    const refs: CellRef[] = [];
     for (let r = b.r1; r <= b.r2; r++) {
       for (let c = b.c1; c <= b.c2; c++) {
         refs.push({ rowId: b.visible[r].id, columnId: columns[c].id });
@@ -793,12 +709,12 @@
     const b = selectionBounds();
     const rowIndex = b ? new Map(b.visible.map((row, i) => [row.id, i])) : null;
     const colIndex = new Map(columns.map((col, i) => [col.id, i]));
-    gridBody.querySelectorAll('td[data-row-id][data-col-id]').forEach((td) => {
-      const rowId = Number(td.dataset.rowId);
-      const colId = Number(td.dataset.colId);
+    gridBody.querySelectorAll<HTMLTableCellElement>('td[data-row-id][data-col-id]').forEach((td) => {
+      const rowId = Number((td as HTMLElement).dataset.rowId);
+      const colId = Number((td as HTMLElement).dataset.colId);
       const r = rowIndex ? rowIndex.get(rowId) : -1;
       const c = colIndex.get(colId);
-      const selected = Boolean(b) && r >= b.r1 && r <= b.r2 && c >= b.c1 && c <= b.c2;
+      const selected = Boolean(b && r !== undefined && c !== undefined && r >= b.r1 && r <= b.r2 && c >= b.c1 && c <= b.c2);
       td.classList.toggle('cell-selected', selected);
     });
     updateSelectionInfo();
@@ -806,7 +722,7 @@
   }
 
   // ---------- Автозаполнение протяжкой ----------
-  let fillDrag = null;
+  let fillDrag: FillDragState | null = null;
 
   function fillHandleEl() {
     let h = document.getElementById('fill-handle');
@@ -921,8 +837,8 @@
     const el2 = document.elementFromPoint(e.clientX, e.clientY);
     const td = el2 && el2.closest && el2.closest('td[data-row-id]');
     let idx = -1;
-    if (td && td.dataset.rowId) {
-      idx = fillDrag.visible.findIndex((r) => r.id === Number(td.dataset.rowId));
+    if (td && (td as HTMLElement).dataset.rowId) {
+      idx = fillDrag.visible.findIndex((r) => r.id === Number((td as HTMLElement).dataset.rowId));
     }
     if (idx === -1) {
       // по координате вертикали — грубая оценка
@@ -968,14 +884,14 @@
   }
 
   async function fillDown(st) {
-    const items = [];
+    const items: Array<{ rowId: number; columnId: number; value: string }> = [];
 
     for (let c = st.c1; c <= st.c2; c++) {
       const col = columns[c];
       if (!col || columnKind(col) === 'weekday') continue;
 
       // значения источника в этом столбце
-      const srcRows = [];
+      const srcRows: Array<{ row: RowRecord; value: string }> = [];
       for (let r = st.r1; r <= st.r2; r++) {
         const row = st.visible[r];
         if (row) srcRows.push({ row, value: String(getCellRaw(row, col.id) ?? '') });
@@ -1032,9 +948,7 @@
       }
 
       renderBody();
-      showToast(`Заполнено ячеек: ${items.length}`, 'success');
     } catch (err) {
-      showToast('Не удалось заполнить', 'error');
       await loadSheet(sheet ? sheet.id : null);
     }
   }
@@ -1052,7 +966,7 @@
     }
     selectionBar.classList.remove('hidden');
     let filled = 0;
-    const numeric = [];
+    const numeric: number[] = [];
     for (const ref of refs) {
       const row = rows.find((r) => r.id === ref.rowId);
       const col = columns.find((c) => c.id === ref.columnId);
@@ -1411,6 +1325,7 @@
       const canvas = document.createElement('canvas');
       measureCtx = canvas.getContext('2d');
     }
+    if (!measureCtx) return String(text ?? '').length * 8;
     measureCtx.font = `${bold ? '700 ' : ''}14px "PT Sans", Arial, sans-serif`;
     return measureCtx.measureText(String(text ?? '')).width;
   }
@@ -1448,7 +1363,6 @@
       () => applyWidths(before),
       () => applyWidths({ ...before, [col.id]: autoWidthForColumn(col) }));
 
-    showToast(`Ширина столбца «${col.name}» подобрана — Ctrl+Z чтобы отменить`, 'success');
   }
 
   function autofitAllColumns() {
@@ -1472,7 +1386,6 @@
       () => applyWidths(before),
       () => applyWidths({ ...before, ...widths }));
 
-    showToast('Ширина столбцов подобрана — Ctrl+Z чтобы отменить', 'success');
   }
 
 
@@ -1491,7 +1404,6 @@
     compactMode = !compactMode;
     localStorage.setItem('sheets_compact', compactMode ? '1' : '0');
     applyDensity();
-    showToast(compactMode ? 'Компактный вид включён' : 'Обычный вид включён');
   }
 
   function setFullscreen(on) {
@@ -1580,7 +1492,7 @@
       inner.appendChild(handle);
 
       inner.addEventListener('click', (e) => {
-        if (e.target.closest('.col-resizer')) return;
+        if ((e.target as HTMLElement | null)?.closest('.col-resizer')) return;
         toggleSort(col.id);
       });
 
@@ -1610,7 +1522,7 @@
 
     // группировка по месяцам (если включена)
     const grouped = groupByMonth && dateColId;
-    let lastGroupKey = null;
+    let lastGroupKey: string | null = null;
 
     // заранее считаем ключ и счётчик для каждой строки
     const rowKeys = grouped
@@ -1619,12 +1531,12 @@
           return d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}` : 'none';
         })
       : null;
-    const groupCounts = {};
-    if (grouped) rowKeys.forEach((k) => { groupCounts[k] = (groupCounts[k] || 0) + 1; });
+    const groupCounts: Record<string, number> = {};
+    if (grouped && rowKeys) rowKeys.forEach((k) => { groupCounts[k] = (groupCounts[k] || 0) + 1; });
 
     visibleRows.forEach((row, idx) => {
       if (grouped) {
-        const key = rowKeys[idx];
+        const key = rowKeys![idx];
         const isCollapsed = collapsedGroups.has(key);
         if (key !== lastGroupKey) {
           lastGroupKey = key;
@@ -1715,8 +1627,8 @@
         if (merge && merge.column_from !== col.id) return;
 
         const td = document.createElement('td');
-        td.dataset.rowId = String(row.id);
-        td.dataset.colId = String(col.id);
+        (td as HTMLElement).dataset.rowId = String(row.id);
+        (td as HTMLElement).dataset.colId = String(col.id);
 
         // объединение: растягиваем на несколько столбцов
         if (merge) {
@@ -1742,6 +1654,35 @@
           td.innerHTML = cellDisplayHtml(col, raw, row);
           td.classList.add('auto-cell');
           td.title = 'Вычисляется автоматически из даты';
+        } else if (kind === 'checkbox') {
+          td.innerHTML = cellDisplayHtml(col, raw, row);
+          td.classList.add('checkbox-cell');
+          const cbMedia = td.querySelector<HTMLInputElement>('input.media-checkbox');
+          if (cbMedia) {
+            cbMedia.addEventListener('click', (e) => e.stopPropagation());
+            cbMedia.addEventListener('change', async () => {
+              if (!canEditNow()) { cbMedia.checked = isMediaChecked(raw); return; }
+              const prevVal = String(getCellRaw(row, col.id) ?? '');
+              const nextVal = cbMedia.checked ? '1' : '';
+              setCellLocal(row.id, col.id, nextVal);
+              try {
+                const r = await apiFetch(`${API}/api/cells`, {
+                  method: 'PUT',
+                  headers: authHeaders({ 'Content-Type': 'application/json' }),
+                  body: JSON.stringify({ rowId: row.id, columnId: col.id, value: nextVal }),
+                });
+                if (!r.ok) throw new Error('Ошибка сохранения');
+                pushHistory({
+                  type: 'cells',
+                  changes: [{ rowId: row.id, columnId: col.id, before: prevVal, after: nextVal }],
+                });
+              } catch {
+                setCellLocal(row.id, col.id, prevVal);
+                cbMedia.checked = isMediaChecked(prevVal);
+              }
+            });
+          }
+          td.title = logged ? 'Нажмите, чтобы поставить или снять галочку' : '';
         } else {
           td.innerHTML = cellDisplayHtml(col, raw, row);
           td.classList.add('editable');
@@ -1833,7 +1774,7 @@
   }
 
   function syncMasterCheckbox() {
-    const master = el('check-all');
+    const master = el<HTMLInputElement>('check-all');
     if (!master) return;
     const visible = getVisibleRows();
     if (visible.length === 0) {
@@ -1981,7 +1922,7 @@
   }
 
   // ---------- Editing ----------
-  let activeEdit = null; // {td, rowId, columnId, original}
+  let activeEdit: ActiveEditState | null = null; // {td, rowId, columnId, original}
 
   // Вставка гиперссылки в редактируемую ячейку (Ctrl+K / кнопка «Ссылка»)
   // ---------- Гиперссылки ----------
@@ -2012,8 +1953,9 @@
   // какая ячейка сейчас в фокусе (для присвоения ссылки выделенной ячейке)
   function currentTargetCell() {
     if (focusedCell) {
-      const row = rows.find((r) => r.id === focusedCell.rowId);
-      const col = columns.find((c) => c.id === focusedCell.columnId);
+      const fc = focusedCell;
+      const row = rows.find((r) => r.id === fc.rowId);
+      const col = columns.find((c) => c.id === fc.columnId);
       if (row && col) return { row, col };
     }
     const b = selectionBounds();
@@ -2025,25 +1967,22 @@
     return null;
   }
 
-  let linkModalCell = null; // { rowId, columnId }
+  let linkModalCell: CellRef | null = null; // { rowId, columnId }
 
-  function openLinkModal(preselect) {
+  function openLinkModal(preselect?: { rowId: number; columnId: number } | { row: RowRecord; col: ColumnRecord } | null) {
     if (!canEditNow()) {
-      showToast('Войдите, чтобы добавлять ссылки', 'error');
       return;
     }
     const target = preselect || currentTargetCell();
     if (!target) {
-      showToast('Сначала выделите ячейку', 'error');
       return;
     }
-    const col = columns.find((c) => c.id === target.col.id || c.id === target.columnId);
+    const rowId = 'row' in target ? target.row.id : target.rowId;
+    const columnId = 'col' in target ? target.col.id : target.columnId;
+    const col = columns.find((c) => c.id === columnId);
     if (col && columnKind(col) === 'weekday') {
-      showToast('День недели вычисляется из даты — ссылку сюда добавить нельзя', 'error');
       return;
     }
-    const rowId = target.row ? target.row.id : target.rowId;
-    const columnId = target.col ? target.col.id : target.columnId;
     linkModalCell = { rowId, columnId };
 
     const row = rows.find((r) => r.id === rowId);
@@ -2113,22 +2052,25 @@
     const label = linkLabel.value.trim();
     const value = buildLinkValue(url, label, linkShowUrl.checked);
     await applyCellValue(linkModalCell.rowId, linkModalCell.columnId, value);
-    pushHistory({
-      type: 'cells',
-      changes: [{
-        rowId: linkModalCell.rowId,
-        columnId: linkModalCell.columnId,
-        before: getCellRaw(rows.find((r) => r.id === linkModalCell.rowId) || { cells: [] }, linkModalCell.columnId),
-        after: value,
-      }],
-    });
+    const targetLinkCell = linkModalCell;
+    if (targetLinkCell) {
+      pushHistory({
+        type: 'cells',
+        changes: [{
+          rowId: targetLinkCell.rowId,
+          columnId: targetLinkCell.columnId,
+          before: getCellRaw(rows.find((r) => r.id === targetLinkCell.rowId) || { cells: [] }, targetLinkCell.columnId),
+          after: value,
+        }],
+      });
+    }
     closeLinkModal();
-    showToast('Ссылка добавлена', 'success');
   }
 
   async function removeLinkFromModalCell() {
     if (!linkModalCell) return;
-    const before = getCellRaw(rows.find((r) => r.id === linkModalCell.rowId) || { cells: [] }, linkModalCell.columnId);
+    const cellTarget = linkModalCell!;
+    const before = getCellRaw(rows.find((r) => r.id === cellTarget.rowId) || { cells: [] }, cellTarget.columnId);
     const parsed = parseLinkValue(before);
     const restored = parsed ? parsed.label : '';
     await applyCellValue(linkModalCell.rowId, linkModalCell.columnId, restored);
@@ -2137,15 +2079,14 @@
       changes: [{ rowId: linkModalCell.rowId, columnId: linkModalCell.columnId, before, after: restored }],
     });
     closeLinkModal();
-    showToast('Ссылка убрана, текст сохранён');
   }
 
   // Ctrl+K при редактировании: вставляем ссылку в текст редактора
   // Вставка ссылки в РЕДАКТИРУЕМУЮ ячейку:
   //  - выделен фрагмент -> оборачиваем только его: «Привет [мир](url)»
   //  - ничего не выделено -> вся ячейка становится ссылкой
-  let inlineLinkSession = null; // { input, start, end }
-  let inlineLinkSel = null;     // выделение, снятое ДО открытия окна
+  let inlineLinkSession: InlineLinkSession | null = null; // { input, start, end }
+  let inlineLinkSel: { start: number; end: number } | null = null;     // выделение, снятое ДО открытия окна
 
   function insertLinkIntoCell(input) {
     if (!input) {
@@ -2230,36 +2171,121 @@
     const col = columns.find((c) => c.id === columnId);
     let kind = columnKind(col);
     if (kind === 'weekday') {
-      showToast('День недели вычисляется автоматически из даты', 'error');
       return;
     }
 
     const raw = getCellRaw(rows.find(r => r.id === rowId) || { cells: [] }, columnId);
     const original = raw ?? '';
 
-    // если в «дате» лежит не дата или в «времени» диапазон — редактируем как обычный текст
+    if (kind === 'checkbox') return;
     if (kind === 'date' && original && !parseDateValue(original)) kind = 'text';
-    if (kind === 'time' && /[-–—]/.test(original)) kind = 'text';
 
     setFocusedCell(rowId, columnId, false);
     td.classList.add('editing');
     td.innerHTML = '';
+
+    function bindClockMask(inp, nextInp) {
+      inp.addEventListener('input', () => {
+        const digits = inp.value.replace(/\D/g, '').slice(0, 4);
+        if (!digits) { inp.value = ''; return; }
+        const formatted = digits.length <= 2 ? digits : digits.slice(0, 2) + ':' + digits.slice(2);
+        if (inp.value !== formatted) inp.value = formatted;
+        if (digits.length === 4 && nextInp) {
+          nextInp.focus();
+          nextInp.select();
+        }
+      });
+      inp.addEventListener('blur', () => {
+        const v = inp.value.trim();
+        if (v) inp.value = formatSingleClock(v) || v;
+      });
+    }
+
+    if (kind === 'time') {
+      const parts = parseTimeRangeParts(original);
+      const wrap = document.createElement('div');
+      wrap.className = 'time-range-editor';
+
+      const s1 = document.createElement('span');
+      s1.className = 'time-range-sep';
+      s1.textContent = 'с';
+
+      const inpStart = document.createElement('input');
+      inpStart.type = 'text';
+      inpStart.className = 'cell-input cell-input-time cell-time-start';
+      inpStart.value = parts.start;
+      inpStart.maxLength = 5;
+      inpStart.inputMode = 'numeric';
+      inpStart.placeholder = '15:00';
+      inpStart.autocomplete = 'off';
+
+      const s2 = document.createElement('span');
+      s2.className = 'time-range-sep';
+      s2.textContent = 'до';
+
+      const inpEnd = document.createElement('input');
+      inpEnd.type = 'text';
+      inpEnd.className = 'cell-input cell-input-time cell-time-end';
+      inpEnd.value = parts.end;
+      inpEnd.maxLength = 5;
+      inpEnd.inputMode = 'numeric';
+      inpEnd.placeholder = '16:00';
+      inpEnd.autocomplete = 'off';
+
+      bindClockMask(inpStart, inpEnd);
+      bindClockMask(inpEnd, null);
+
+      wrap.appendChild(s1);
+      wrap.appendChild(inpStart);
+      wrap.appendChild(s2);
+      wrap.appendChild(inpEnd);
+      td.appendChild(wrap);
+
+      inpStart.focus();
+      try { inpStart.setSelectionRange(0, inpStart.value.length); } catch { /* ignore */ }
+
+      activeEdit = { td, rowId, columnId, original, kind };
+
+      [inpStart, inpEnd].forEach((inp) => {
+        inp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            finishAndMove(activeEdit, e.shiftKey ? -1 : 1, 0);
+          } else if (e.key === 'Tab') {
+            if (!e.shiftKey && inp === inpStart) {
+              e.preventDefault();
+              inpEnd.focus();
+              inpEnd.select();
+              return;
+            }
+            if (e.shiftKey && inp === inpEnd) {
+              e.preventDefault();
+              inpStart.focus();
+              inpStart.select();
+              return;
+            }
+            e.preventDefault();
+            finishAndMove(activeEdit, 0, e.shiftKey ? -1 : 1);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            cancelCellEdit();
+          }
+        });
+        inp.addEventListener('blur', () => {
+          setTimeout(() => {
+            if (td.contains(document.activeElement)) return;
+            if (activeEdit && activeEdit.td === td) finishCellEdit(activeEdit, false);
+          }, 10);
+        });
+      });
+      return;
+    }
 
     const editor = document.createElement('input');
     if (kind === 'date') {
       editor.type = 'date';
       editor.className = 'cell-input cell-input-date';
       editor.value = toIsoDate(original);
-    } else if (kind === 'time') {
-      // своё поле «ЧЧ:ММ» вместо input[type=time]:
-      // нативный в узкой колонке обрезает минуты и показывает AM/PM
-      editor.type = 'text';
-      editor.className = 'cell-input cell-input-time';
-      editor.value = normalizeTimeForInput(original);
-      editor.maxLength = 5;
-      editor.inputMode = 'numeric';
-      editor.placeholder = 'ЧЧ:ММ';
-      editor.autocomplete = 'off';
     } else {
       editor.type = 'text';
       editor.className = 'cell-input';
@@ -2270,39 +2296,10 @@
     editor.focus();
     if (editor.tagName === 'INPUT') {
       if (kind === 'date') {
-        // для даты нативный календарь удобен — оставляем
         try { if (typeof editor.showPicker === 'function') editor.showPicker(); } catch { /* ignore */ }
-      } else if (kind === 'time') {
-        // ставим курсор в часы, выделяем — можно сразу печатать
-        try { editor.setSelectionRange(0, editor.value.length); } catch { /* ignore */ }
       } else {
         editor.select();
       }
-    }
-
-    // автоформат времени: печатаешь «930» -> 09:30, «1430» -> 14:30
-    if (kind === 'time') {
-      editor.addEventListener('input', () => {
-        const digits = editor.value.replace(/\D/g, '').slice(0, 4);
-        if (!digits) { editor.value = ''; return; }
-        let formatted;
-        if (digits.length <= 2) {
-          formatted = digits;
-        } else {
-          formatted = digits.slice(0, 2) + ':' + digits.slice(2);
-        }
-        if (editor.value !== formatted) editor.value = formatted;
-      });
-      // при уходе из поля добиваем до ЧЧ:ММ
-      editor.addEventListener('blur', () => {
-        const v = editor.value.trim();
-        if (/^\d{1,2}$/.test(v)) {
-          editor.value = String(Math.min(23, Number(v))).padStart(2, '0') + ':00';
-        } else if (/^\d{1,2}:\d{1,2}$/.test(v)) {
-          const [h, m] = v.split(':');
-          editor.value = `${String(Math.min(23, Number(h))).padStart(2, '0')}:${String(Math.min(59, Number(m))).padStart(2, '0')}`;
-        }
-      });
     }
 
     activeEdit = { td, rowId, columnId, original, kind };
@@ -2311,8 +2308,6 @@
       if (editor.tagName === 'INPUT' && (kind === 'text' || kind === 'link') &&
           (e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
-        // запоминаем текущее выделение до открытия окна —
-        // setSelectionRange вызываем синхронно, пока редактор в фокусе
         inlineLinkSel = {
           start: editor.selectionStart ?? 0,
           end: editor.selectionEnd ?? 0,
@@ -2332,15 +2327,7 @@
       }
     });
 
-    // пасхалка: слово «коч» в любой ячейке (только если включена кнопкой)
-    if (editor.tagName === 'INPUT') {
-      editor.addEventListener('input', () => {
-        if (kocEnabled && KOC_TRIGGER.test(editor.value)) triggerKoc();
-      });
-    }
-
-    // для даты/времени сохраняем сразу после выбора
-    if (kind === 'date' || kind === 'time') {
+    if (kind === 'date') {
       editor.addEventListener('change', () => {
         if (activeEdit && activeEdit.td === td) {
           finishCellEdit(activeEdit, false);
@@ -2349,9 +2336,7 @@
     }
 
     editor.addEventListener('blur', () => {
-      // delay to allow click actions
       setTimeout(() => {
-        // если открыто окно ссылки — не закрываем редактор, иначе потеряем выделение
         if (linkModal && !linkModal.classList.contains('hidden')) return;
         if (activeEdit && activeEdit.td === td) finishCellEdit(activeEdit, false);
       }, 0);
@@ -2371,11 +2356,18 @@
   }
 
   async function finishCellEdit(edit, silent) {
-    const editor = edit.td.querySelector('.cell-input, .cell-select');
-    if (!editor) { activeEdit = null; return; }
-    let newValue = editor.value;
-    if (edit.kind === 'date') newValue = editor.value ? fromIsoDate(editor.value) : '';
-    else if (edit.kind === 'time') newValue = editor.value ? normalizeTimeForInput(editor.value) : '';
+    let newValue = '';
+    if (edit.kind === 'time') {
+      const sInp = edit.td.querySelector('.cell-time-start');
+      const eInp = edit.td.querySelector('.cell-time-end');
+      if (!sInp && !eInp) { activeEdit = null; return; }
+      newValue = buildTimeRangeValue(sInp ? sInp.value : '', eInp ? eInp.value : '');
+    } else {
+      const editor = edit.td.querySelector('.cell-input, .cell-select');
+      if (!editor) { activeEdit = null; return; }
+      newValue = editor.value;
+      if (edit.kind === 'date') newValue = editor.value ? fromIsoDate(editor.value) : '';
+    }
     const { td, rowId, columnId, original } = edit;
     activeEdit = null;
     td.classList.remove('editing');
@@ -2419,7 +2411,6 @@
     } catch (err) {
       setCellLocal(rowId, columnId, original);
       td.innerHTML = display(original);
-      if (!silent) showToast(err.message || 'Ошибка сохранения', 'error');
       flushPendingReload();
     }
   }
@@ -2456,7 +2447,7 @@
     focusedCell = (rowId == null || columnId == null) ? null : { rowId, columnId };
     gridBody.querySelectorAll('td.cell-focused').forEach((td) => td.classList.remove('cell-focused'));
     if (!focusedCell) return;
-    const td = gridBody.querySelector(`td[data-row-id="${rowId}"][data-col-id="${columnId}"]`);
+    const td = gridBody.querySelector<HTMLTableCellElement>(`td[data-row-id="${rowId}"][data-col-id="${columnId}"]`);
     if (!td) return;
     td.classList.add('cell-focused');
     if (!td.hasAttribute('tabindex')) td.tabIndex = -1;
@@ -2498,7 +2489,7 @@
     }
 
     // завершаем редактирование другой ячейки до preventDefault
-    const active = document.activeElement;
+    const active = document.activeElement as HTMLElement | null;
     if (active && active !== document.body && typeof active.blur === 'function') {
       try { active.blur(); } catch { /* ignore */ }
     }
@@ -2507,7 +2498,8 @@
     const alreadyFocused = Boolean(
       focusedCell && focusedCell.rowId === rowId && focusedCell.columnId === columnId
     );
-    const extend = e.shiftKey && cellSelection;
+    const prevSel = cellSelection;
+    const extend = Boolean(e.shiftKey && prevSel);
     dragSelect = {
       startX: e.clientX,
       startY: e.clientY,
@@ -2516,8 +2508,8 @@
       shift: e.shiftKey,
     };
     cellSelection = {
-      anchorRowId: extend ? cellSelection.anchorRowId : rowId,
-      anchorColId: extend ? cellSelection.anchorColId : columnId,
+      anchorRowId: extend && prevSel ? prevSel.anchorRowId : rowId,
+      anchorColId: extend && prevSel ? prevSel.anchorColId : columnId,
       focusRowId: rowId,
       focusColId: columnId,
     };
@@ -2536,9 +2528,10 @@
     const element = document.elementFromPoint(e.clientX, e.clientY);
     const td = element && element.closest('td[data-row-id][data-col-id]');
     if (!td) return;
-    const rowId = Number(td.dataset.rowId);
-    const columnId = Number(td.dataset.colId);
-    if (cellSelection && cellSelection.focusRowId === rowId && cellSelection.focusColId === columnId) return;
+    const rowId = Number((td as HTMLElement).dataset.rowId);
+    const columnId = Number((td as HTMLElement).dataset.colId);
+    if (!cellSelection) return;
+    if (cellSelection.focusRowId === rowId && cellSelection.focusColId === columnId) return;
     cellSelection.focusRowId = rowId;
     cellSelection.focusColId = columnId;
     setFocusedCell(rowId, columnId, true);
@@ -2555,14 +2548,15 @@
     // Не срабатывает, если: тянули выделение, была клавиша Shift,
     // или это второй клик по уже открытому редактору.
     if (!moved && !shift && canEditNow() && focusedCell && !activeEdit) {
+      const fc = focusedCell;
       const td = gridBody.querySelector(
-        `td[data-row-id="${focusedCell.rowId}"][data-col-id="${focusedCell.columnId}"]`
+        `td[data-row-id="${fc.rowId}"][data-col-id="${fc.columnId}"]`
       );
       if (td) {
-        const col = columns.find((c) => c.id === focusedCell.columnId);
+        const col = columns.find((c) => c.id === fc.columnId);
         // «день недели» не редактируется — не открываем на него редактор
         if (col && columnKind(col) !== 'weekday') {
-          startCellEdit(td, focusedCell.rowId, focusedCell.columnId);
+          startCellEdit(td as HTMLTableCellElement, fc.rowId, fc.columnId);
         }
       }
     }
@@ -2693,24 +2687,20 @@
 
   async function undo() {
     if (!canEditNow() || undoStack.length === 0) {
-      showToast('Нечего отменять', 'error');
       return;
     }
     const entry = undoStack.pop();
     await applyHistoryEntry(entry, 'before');
     redoStack.push(entry);
-    showToast(entry.label ? 'Отменено: ' + entry.label : 'Действие отменено');
   }
 
   async function redo() {
     if (!canEditNow() || redoStack.length === 0) {
-      showToast('Нечего повторять', 'error');
       return;
     }
     const entry = redoStack.pop();
     await applyHistoryEntry(entry, 'after');
     undoStack.push(entry);
-    showToast(entry.label ? 'Повторено: ' + entry.label : 'Действие повторено');
   }
 
   async function persistCellChanges(changes) {
@@ -2743,7 +2733,7 @@
     if (!canEditNow()) return;
     const refs = getSelectedCellRefs();
     if (!refs.length) return;
-    const changes = [];
+    const changes: CellChange[] = [];
     for (const ref of refs) {
       const col = columns.find((c) => c.id === ref.columnId);
       const row = rows.find((r) => r.id === ref.rowId);
@@ -2754,28 +2744,24 @@
       changes.push({ rowId: row.id, columnId: col.id, before, after: '' });
     }
     if (!changes.length) {
-      if (refs.length) showToast('Нечего очищать');
       return;
     }
     await persistCellChanges(changes);
     renderBody();
     updateStats();
-    showToast(`Очищено ячеек: ${changes.length}`, 'success');
   }
 
   async function fillSelectedCells() {
     if (!canEditNow()) return;
     const value = selectionFillValue.value;
     if (value === '') {
-      showToast('Введите значение для заполнения', 'error');
       return;
     }
     const refs = getSelectedCellRefs();
     if (!refs.length) {
-      showToast('Сначала выделите ячейки', 'error');
       return;
     }
-    const changes = [];
+    const changes: CellChange[] = [];
     for (const ref of refs) {
       const col = columns.find((c) => c.id === ref.columnId);
       const row = rows.find((r) => r.id === ref.rowId);
@@ -2785,13 +2771,11 @@
       changes.push({ rowId: row.id, columnId: col.id, before, after: value });
     }
     if (!changes.length) {
-      showToast('В выделении нет ячеек для заполнения', 'error');
       return;
     }
     await persistCellChanges(changes);
     renderBody();
     updateStats();
-    showToast(`Заполнено ячеек: ${changes.length}`, 'success');
   }
 
   async function writeTextToClipboard(text) {
@@ -2821,7 +2805,6 @@
     if (!text) return;
     internalClipboard = text;
     const ok = await writeTextToClipboard(text);
-    showToast(ok ? 'Скопировано' : 'Не удалось скопировать в буфер обмена', ok ? '' : 'error');
   }
 
   async function cutSelectionToClipboard() {
@@ -2836,14 +2819,15 @@
   function rangeToTsv() {
     const b = selectionBounds();
     if (!b) {
-      if (!focusedCell) return '';
-      const row = rows.find((r) => r.id === focusedCell.rowId);
-      const col = columns.find((c) => c.id === focusedCell.columnId);
+      const fc = focusedCell;
+      if (!fc) return '';
+      const row = rows.find((r) => r.id === fc.rowId);
+      const col = columns.find((c) => c.id === fc.columnId);
       return row && col ? displayValueForCell(row, col) : '';
     }
-    const lines = [];
+    const lines: string[] = [];
     for (let r = b.r1; r <= b.r2; r++) {
-      const vals = [];
+      const vals: string[] = [];
       for (let c = b.c1; c <= b.c2; c++) {
         vals.push(displayValueForCell(b.visible[r], columns[c]));
       }
@@ -2866,7 +2850,7 @@
     const r0 = visible.findIndex((r) => r.id === startRowId);
     const c0 = columns.findIndex((c) => c.id === startColId);
     if (r0 === -1 || c0 === -1) return;
-    const changes = [];
+    const changes: CellChange[] = [];
     for (let dr = 0; dr < matrix.length; dr++) {
       const row = visible[r0 + dr];
       if (!row) break;
@@ -2882,20 +2866,18 @@
       }
     }
     if (!changes.length) {
-      showToast('Нет данных для вставки');
       return;
     }
     await persistCellChanges(changes);
     renderBody();
     updateStats();
-    showToast(`Вставлено ячеек: ${changes.length}`, 'success');
   }
 
   // ---------- Row operations ----------
   async function duplicateRow(rowId) {
     if (!canEditNow() || !sheet) return;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/rows/${rowId}/duplicate`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/rows/${rowId}/duplicate`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: '{}',
@@ -2903,16 +2885,14 @@
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось дублировать строку');
       await loadSheet();
-      showToast('Строка продублирована', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
   async function insertRowBelow(rowId) {
     if (!canEditNow() || !sheet) return;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/rows/${rowId}/insert-below`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/rows/${rowId}/insert-below`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: '{}',
@@ -2920,18 +2900,16 @@
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось добавить строку');
       await loadSheet();
-      showToast('Строка добавлена', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
   // ---------- Контекстное меню ячейки ----------
   // Фильтр по значению (улучшение 1) + копирование строки как текста (улучшение 6)
-  let openCellMenuEl = null;
+  let openCellMenuEl: HTMLElement | null = null;
 
   // активные фильтры по значению: [{ columnId, value }]
-  let valueFilters = [];
+  let valueFilters: ValueFilterItem[] = [];
 
   function closeCellMenu() {
     // не удаляем узел из DOM — он переиспользуется, просто прячем
@@ -2984,7 +2962,7 @@
       host.id = 'filter-chips';
       host.className = 'filter-chips';
       const tb = document.querySelector('.toolbar-secondary');
-      if (tb) tb.parentNode.insertBefore(host, tb.nextSibling);
+      if (tb) tb.parentNode?.insertBefore(host, tb.nextSibling);
     }
     if (!valueFilters.length) {
       host.innerHTML = '';
@@ -3020,7 +2998,7 @@
   function rowToPlainText(row) {
     const dateCol = columns.find((c) => columnKind(c) === 'date');
     const dateRaw = dateCol ? getCellRaw(row, dateCol.id) : '';
-    const parts = [];
+    const parts: string[] = [];
     columns.forEach((col) => {
       if (columnKind(col) === 'weekday') return; // дублирует дату
       const text = displayValueForCell(row, col).trim();
@@ -3037,18 +3015,16 @@
     if (!row) return;
     const text = rowToPlainText(row);
     if (!text) {
-      showToast('Строка пустая — нечего копировать', 'error');
       return;
     }
     const ok = await writeTextToClipboard(text);
-    showToast(ok ? 'Строка скопирована как текст' : 'Не удалось скопировать', ok ? 'success' : 'error');
   }
 
   function openCellMenu(x, y, row, col, rawValue) {
     closeCellMenu();
     if (!cellMenu) return;
 
-    const items = [];
+    const items: Array<{ separator?: boolean; label?: string; icon?: string; danger?: boolean; action?: () => void }> = [];
     const trimmed = String(rawValue ?? '').trim();
     const parsedForMenu = parseLinkValue(trimmed);
     // для показа в меню — текст ссылки, а не сырой markdown
@@ -3124,12 +3100,12 @@
       ic.className = 'cell-menu-icon';
       ic.textContent = it.icon || '';
       const tx = document.createElement('span');
-      tx.textContent = it.label;
+      tx.textContent = it.label || '';
       btn.appendChild(ic);
       btn.appendChild(tx);
       btn.addEventListener('click', () => {
         closeCellMenu();
-        it.action();
+        it.action?.();
       });
       cellMenu.appendChild(btn);
     });
@@ -3147,7 +3123,7 @@
   }
 
   // ---------- Column menu ----------
-  let openColumnMenuEl = null;
+  let openColumnMenuEl: HTMLElement | null = null;
 
   function closeColumnMenu() {
     if (openColumnMenuEl) {
@@ -3201,7 +3177,7 @@
     const name = prompt('Новое название столбца:', col.name);
     if (!name || !name.trim() || name.trim() === col.name) return;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/columns/${col.id}`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/columns/${col.id}`, {
         method: 'PATCH',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ name: name.trim() }),
@@ -3209,39 +3185,34 @@
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось переименовать столбец');
       await loadSheet();
-      showToast('Столбец переименован', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
   async function deleteColumn(col) {
     if (!canEditNow() || !sheet) return;
     if (columns.length <= 1) {
-      showToast('Нельзя удалить последний столбец', 'error');
       return;
     }
     if (!confirm(`Удалить столбец «${col.name}» и все данные в нём?`)) return;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/columns/${col.id}`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/columns/${col.id}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось удалить столбец');
       await loadSheet();
-      showToast('Столбец удалён', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
   function refreshComputedDisplays() {
     // update cells that show formulas (they may depend on changed cell)
-    gridBody.querySelectorAll('td[data-row-id][data-col-id]').forEach((td) => {
+    gridBody.querySelectorAll<HTMLTableCellElement>('td[data-row-id][data-col-id]').forEach((td) => {
       if (td.classList.contains('editing')) return;
-      const rowId = Number(td.dataset.rowId);
-      const colId = Number(td.dataset.colId);
+      const rowId = Number((td as HTMLElement).dataset.rowId);
+      const colId = Number((td as HTMLElement).dataset.colId);
       const row = rows.find(r => r.id === rowId);
       if (!row) return;
       const raw = getCellRaw(row, colId);
@@ -3253,7 +3224,7 @@
   }
 
   // ---------- Data operations ----------
-  async function loadSheet(sheetId) {
+  async function loadSheet(sheetId?: number | null) {
     try {
       const url = sheetId ? `${API}/api/sheets/${sheetId}` : `${API}/api/sheet`;
       const r = await apiFetch(url);
@@ -3275,13 +3246,12 @@
       renderSheetTabs();
     } catch (err) {
       console.error(err);
-      showToast(err.message || 'Не удалось загрузить таблицу', 'error');
       statsEl.textContent = 'Ошибка загрузки данных';
     }
   }
 
   // ---------- Вкладки листов ----------
-  let sheetList = [];
+  let sheetList: SheetSummary[] = [];
 
   async function loadSheetList() {
     try {
@@ -3340,13 +3310,11 @@
       if (!r.ok) throw new Error(data.error || 'Не удалось создать лист');
       await loadSheetList();
       await loadSheet(data.id);
-      showToast('Лист создан', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
-  let openTabMenu = null;
+  let openTabMenu: HTMLElement | null = null;
   function openSheetTabMenu(s, x, y) {
     closeSheetTabMenu();
     const menu = document.createElement('div');
@@ -3402,10 +3370,8 @@
       });
       if (!r.ok) throw new Error('Не удалось переименовать');
       await loadSheetList();
-      if (s.id === activeSheetId) { sheet.name = name.trim(); }
-      showToast('Лист переименован', 'success');
+      if (s.id === activeSheetId && sheet) { sheet.name = name.trim(); }
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
@@ -3420,15 +3386,12 @@
       if (!r.ok) throw new Error(data.error || 'Не удалось скопировать');
       await loadSheetList();
       await loadSheet(data.id);
-      showToast('Лист скопирован', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
   async function deleteSheet(s) {
     if (sheetList.length <= 1) {
-      showToast('Нельзя удалить единственный лист', 'error');
       return;
     }
     if (!confirm(`Удалить лист «${s.name}» со всеми данными?`)) return;
@@ -3443,16 +3406,14 @@
       if (s.id === activeSheetId && sheetList.length) {
         await loadSheet(sheetList[0].id);
       }
-      showToast('Лист удалён');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
   async function addRow() {
     if (!canEditNow() || !sheet) return;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/rows`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/rows`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({}),
@@ -3463,7 +3424,6 @@
       const wrapper = el('table-wrapper');
       wrapper.scrollTop = wrapper.scrollHeight;
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
@@ -3472,7 +3432,7 @@
     const name = prompt('Название нового столбца:');
     if (!name || !name.trim()) return;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/columns`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/columns`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ name: name.trim() }),
@@ -3481,7 +3441,6 @@
       if (!r.ok) throw new Error(data.error || 'Не удалось добавить столбец');
       await loadSheet();
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
@@ -3489,7 +3448,7 @@
     if (!canEditNow() || !sheet) return;
     if (!confirm('Удалить строку?')) return;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/rows/${rowId}`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/rows/${rowId}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
@@ -3506,15 +3465,13 @@
         cells: snapshot.cells || [],
         orderIndex: snapshot.order_index,
       });
-      showToast('Строка удалена — Ctrl+Z чтобы вернуть');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
   async function restoreDeletedRow(entry) {
     if (!canEditNow() || !sheet) return;
-    const r = await apiFetch(`${API}/api/sheets/${sheet.id}/rows/${entry.rowId}/restore`, {
+    const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/rows/${entry.rowId}/restore`, {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ cells: entry.cells || [] }),
@@ -3527,15 +3484,13 @@
   async function hardDeleteRow(rowId) {
     if (!canEditNow() || !sheet) return;
     try {
-      await apiFetch(`${API}/api/sheets/${sheet.id}/rows/${rowId}`, {
+      await apiFetch(`${API}/api/sheets/${sheet!.id}/rows/${rowId}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
       selectedRowIds.delete(rowId);
       await loadSheet();
-      showToast('Строка удалена');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
@@ -3543,14 +3498,13 @@
     if (!canEditNow() || !sheet) return;
     const ids = [...selectedRowIds];
     if (ids.length === 0) {
-      showToast('Сначала выберите строки', 'error');
       return;
     }
     if (!confirm(`Удалить выбранные строки (${ids.length})?`)) return;
     let okCount = 0;
     for (const id of ids) {
       try {
-        const r = await apiFetch(`${API}/api/sheets/${sheet.id}/rows/${id}`, {
+        const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/rows/${id}`, {
           method: 'DELETE',
           headers: authHeaders(),
         });
@@ -3558,7 +3512,6 @@
       } catch { /* continue */ }
     }
     await loadSheet();
-    showToast(`Удалено строк: ${okCount}`, 'success');
   }
 
   async function bulkApply() {
@@ -3566,11 +3519,11 @@
     const ids = [...selectedRowIds];
     const colId = Number(bulkColumn.value);
     const value = bulkValue.value;
-    if (ids.length === 0) { showToast('Сначала выберите строки', 'error'); return; }
-    if (!colId) { showToast('Выберите столбец для заполнения', 'error'); return; }
+    if (ids.length === 0) { return; }
+    if (!colId) { return; }
 
     let ok = 0;
-    const changes = [];
+    const changes: CellChange[] = [];
     for (const rowId of ids) {
       const row = rows.find((r) => r.id === rowId);
       if (!row) continue;
@@ -3599,12 +3552,14 @@
       pushHistory({ type: 'cells', changes });
     }
     render();
-    showToast(`Обновлено ячеек: ${ok}`, 'success');
   }
 
   // ---------- Import / Export CSV ----------
-  function csvEscape(value) {
-    const s = String(value ?? '');
+  function csvEscape(value: unknown): string {
+    let s = String(value ?? '');
+    if (/^[=+@\t\r]/.test(s) || (/^-/.test(s) && !/^-\d+([.,]\d+)?$/.test(s.trim()))) {
+      s = "'" + s;
+    }
     if (/[;"\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
     return s;
   }
@@ -3613,7 +3568,7 @@
     const visible = getVisibleRows();
     const header = columns.map(c => c.name);
     const dateCol = columns.find((c) => columnKind(c) === 'date');
-    const lines = [];
+    const lines: string[] = [];
     lines.push(header.map(csvEscape).join(';'));
     visible.forEach((row) => {
       const line = columns.map((col) => {
@@ -3643,22 +3598,34 @@
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    showToast('CSV-файл сформирован', 'success');
+  }
+
+  function decodeCsvBytes(buf) {
+    const u8 = new Uint8Array(buf);
+    if (u8.length >= 3 && u8[0] === 0xEF && u8[1] === 0xBB && u8[2] === 0xBF) {
+      return new TextDecoder('utf-8').decode(u8.subarray(3));
+    }
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(u8);
+    } catch {
+      return new TextDecoder('windows-1251').decode(u8);
+    }
   }
 
   function parseCsv(text) {
-    // Simple CSV parser supporting ; and , and quotes
-    const rows = [];
+    const sample = text.split(/\r?\n/).slice(0, 5).join('\n');
+    const semis = (sample.match(/;/g) || []).length;
+    const commas = (sample.match(/,/g) || []).length;
+    const tabs = (sample.match(/\t/g) || []).length;
+    let delim = ';';
+    if (tabs > semis && tabs > commas) delim = '\t';
+    else if (commas > semis) delim = ',';
+
+    const rows: string[][] = [];
     let i = 0;
     let field = '';
-    let row = [];
+    let row: string[] = [];
     let inQuotes = false;
-
-    // detect delimiter by first line
-    const firstLine = text.split(/\r?\n/)[0] || '';
-    const semis = (firstLine.match(/;/g) || []).length;
-    const commas = (firstLine.match(/,/g) || []).length;
-    const delim = semis >= commas ? ';' : ',';
 
     while (i < text.length) {
       const ch = text[i];
@@ -3673,18 +3640,16 @@
         if (ch === delim) { row.push(field); field = ''; i++; continue; }
         if (ch === '\n') {
           row.push(field); field = '';
-          // skip empty trailing line
-          if (!(row.length === 1 && row[0] === '')) rows.push(row);
+          if (row.some((c) => c.trim() !== '')) rows.push(row);
           row = []; i++; continue;
         }
         if (ch === '\r') { i++; continue; }
         field += ch; i++; continue;
       }
     }
-    // last field
     if (field.length > 0 || row.length > 0) {
       row.push(field);
-      if (!(row.length === 1 && row[0] === '')) rows.push(row);
+      if (row.some((c) => c.trim() !== '')) rows.push(row);
     }
     return rows;
   }
@@ -3692,30 +3657,63 @@
   async function importCsvFile(file) {
     if (!canEditNow() || !sheet) return;
     try {
-      const text = await file.text();
-      const parsed = parseCsv(text.replace(/^\uFEFF/, ''));
+      const buf = await file.arrayBuffer();
+      const text = decodeCsvBytes(buf).replace(/^\uFEFF/, '');
+      const parsed = parseCsv(text);
       if (parsed.length < 2) {
-        showToast('В CSV нет данных для импорта', 'error');
+        alert('В CSV недостаточно данных для импорта');
         return;
       }
-      const headers = parsed[0].map(h => String(h || '').trim());
-      const dataRows = parsed.slice(1);
+      let headerIdx = 0;
+      for (let i = 0; i < Math.min(5, parsed.length - 1); i++) {
+        const nonEmpty = parsed[i].filter((v) => String(v ?? '').trim() !== '');
+        const joined = nonEmpty.join(' ').toLowerCase();
+        if (nonEmpty.length >= 2 && (joined.includes('дата') || joined.includes('мероприят') || joined.includes('время'))) {
+          headerIdx = i;
+          break;
+        }
+      }
+      const headers = parsed[headerIdx].map(h => String(h || '').trim());
+      const dataRows = parsed.slice(headerIdx + 1);
 
-      if (!confirm(`Импортировать строки: ${dataRows.length}? Данные будут добавлены в таблицу.`)) return;
-
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/import`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/import`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ headers, rows: dataRows }),
       });
       const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(data.error || 'Ошибка импорта');
+      if (!r.ok) throw new Error(data.error || 'Ошибка импорта CSV');
       await loadSheet();
-      showToast(`Импортировано строк: ${data.imported ?? 0}`, 'success');
     } catch (err) {
-      showToast(err.message || 'Ошибка импорта', 'error');
+      alert(errMsg(err, 'Ошибка импорта CSV'));
     } finally {
       importFile.value = '';
+    }
+  }
+
+  async function importXlsxFileAction(file) {
+    if (!canEditNow() || !sheet) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...Array.from(bytes.subarray(i, i + chunk)));
+      }
+      const base64 = btoa(binary);
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/import-xlsx`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ base64 }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Ошибка импорта Excel');
+      await loadSheet();
+    } catch (err) {
+      alert(errMsg(err, 'Ошибка импорта Excel'));
+    } finally {
+      if (importXlsxFile) importXlsxFile.value = '';
     }
   }
 
@@ -3754,7 +3752,6 @@
       setAuth(data.token, data.user);
       closeLogin();
       render();
-      showToast('Вход выполнен', 'success');
     } catch (err) {
       loginErr.textContent = 'Ошибка соединения с сервером';
     } finally {
@@ -3766,12 +3763,11 @@
     setAuth('', null);
     selectedRowIds.clear();
     render();
-    showToast('Вы вышли из режима редактирования');
   }
 
   // ---------- Форма заполнения строки ----------
-  let rowFormTarget = null;   // rowId, в который пишем (null = создать новую)
-  let rowFormInputs = [];     // { colId, kind, input }
+  let rowFormTarget: number | null = null;   // rowId, в который пишем (null = создать новую)
+  let rowFormInputs: RowFormFieldItem[] = [];     // { colId, kind, input }
 
   // поле формы под тип столбца
   function buildFieldForColumn(col) {
@@ -3781,7 +3777,7 @@
 
     const label = document.createElement('label');
     label.className = 'field-label';
-    label.textContent = col.name;
+    label.textContent = normalizeColumnName(col.name);
 
     let input;
 
@@ -3802,19 +3798,47 @@
       input.type = 'date';
       input.className = 'input';
     } else if (kind === 'time') {
-      input = document.createElement('input');
-      input.type = 'text';
-      input.className = 'input';
-      input.placeholder = 'ЧЧ:ММ';
-      input.maxLength = 5;
-      input.inputMode = 'numeric';
-      input.autocomplete = 'off';
-      input.addEventListener('input', () => {
-        const digits = input.value.replace(/\D/g, '').slice(0, 4);
-        if (!digits) { input.value = ''; return; }
-        const formatted = digits.length <= 2 ? digits : digits.slice(0, 2) + ':' + digits.slice(2);
-        if (input.value !== formatted) input.value = formatted;
+      const box = document.createElement('div');
+      box.className = 'row-form-time-range';
+      const s1 = document.createElement('span');
+      s1.textContent = 'с';
+      const inpStart = document.createElement('input');
+      inpStart.type = 'text';
+      inpStart.className = 'input rf-time-start';
+      inpStart.placeholder = '15:00';
+      inpStart.maxLength = 5;
+      inpStart.inputMode = 'numeric';
+      inpStart.autocomplete = 'off';
+
+      const s2 = document.createElement('span');
+      s2.textContent = 'до';
+      const inpEnd = document.createElement('input');
+      inpEnd.type = 'text';
+      inpEnd.className = 'input rf-time-end';
+      inpEnd.placeholder = '16:00';
+      inpEnd.maxLength = 5;
+      inpEnd.inputMode = 'numeric';
+      inpEnd.autocomplete = 'off';
+
+      [inpStart, inpEnd].forEach((elInp, idxInp) => {
+        elInp.addEventListener('input', () => {
+          const digits = elInp.value.replace(/\D/g, '').slice(0, 4);
+          if (!digits) { elInp.value = ''; return; }
+          const formatted = digits.length <= 2 ? digits : digits.slice(0, 2) + ':' + digits.slice(2);
+          if (elInp.value !== formatted) elInp.value = formatted;
+          if (digits.length === 4 && idxInp === 0) { inpEnd.focus(); inpEnd.select(); }
+        });
       });
+
+      box.appendChild(s1);
+      box.appendChild(inpStart);
+      box.appendChild(s2);
+      box.appendChild(inpEnd);
+      input = box;
+    } else if (kind === 'checkbox') {
+      input = document.createElement('input');
+      input.type = 'checkbox';
+      input.className = 'media-checkbox';
     } else if (kind === 'link') {
       input = document.createElement('input');
       input.type = 'url';
@@ -3837,7 +3861,12 @@
     }
 
     label.htmlFor = 'rf-' + col.id;
-    input.id = 'rf-' + col.id;
+    if (kind === 'time') {
+      const startInput = input.querySelector('.rf-time-start');
+      if (startInput) startInput.id = 'rf-' + col.id;
+    } else {
+      input.id = 'rf-' + col.id;
+    }
     wrap.appendChild(label);
     wrap.appendChild(input);
 
@@ -3867,7 +3896,11 @@
         'Будет создана новая строка в конце таблицы.';
     }
 
+    const seenFormCols = new Set<string>();
     columns.forEach((col) => {
+      const colKey = normalizeColumnKey(col.name);
+      if (colKey && seenFormCols.has(colKey)) return;
+      if (colKey) seenFormCols.add(colKey);
       const { wrap, input, kind } = buildFieldForColumn(col);
       rowFormFields.appendChild(wrap);
       rowFormInputs.push({ colId: col.id, kind, input, name: col.name });
@@ -3875,16 +3908,23 @@
       // подставляем текущее значение, если пишем в существующую строку
       if (rowFormTarget) {
         const raw = String(getCellRaw(rows.find((r) => r.id === rowFormTarget) || { cells: [] }, col.id) ?? '');
-        if (kind === 'date') input.value = toIsoDate(raw);
-        else if (kind === 'weekday') input.value = weekdayFromDate(getCellRaw(rows.find((r) => r.id === rowFormTarget) || { cells: [] }, (columns.find((c) => columnKind(c) === 'date') || {}).id)) || '';
-        else if (kind === 'time') input.value = normalizeTimeForInput(raw);
-        else input.value = raw;
+        if (kind === 'date') (input as HTMLInputElement).value = toIsoDate(raw);
+        else if (kind === 'weekday') (input as HTMLInputElement).value = weekdayFromDate(getCellRaw(rows.find((r) => r.id === rowFormTarget) || { cells: [] }, (columns.find((c) => columnKind(c) === 'date') || {}).id)) || '';
+        else if (kind === 'time') {
+          const parts = parseTimeRangeParts(raw);
+          const sInp = (input as HTMLElement).querySelector<HTMLInputElement>('.rf-time-start');
+          const eInp = (input as HTMLElement).querySelector<HTMLInputElement>('.rf-time-end');
+          if (sInp) sInp.value = parts.start;
+          if (eInp) eInp.value = parts.end;
+        } else if (kind === 'checkbox') {
+          (input as HTMLInputElement).checked = isMediaChecked(raw);
+        } else (input as HTMLInputElement | HTMLTextAreaElement).value = raw;
       }
     });
 
     syncWeekdayPreview();
     rowFormModal.classList.remove('hidden');
-    const first = rowFormInputs.find((f) => f.kind !== 'weekday' && !f.input.readOnly);
+    const first = rowFormInputs.find((f) => f.kind !== 'weekday' && !(f.input as HTMLInputElement).readOnly);
     if (first) setTimeout(() => first.input.focus(), 40);
   }
 
@@ -3912,16 +3952,18 @@
     rowFormErr.textContent = '';
 
     // собираем значения
-    const values = [];
+    const values: Array<{ columnId: number; value: string }> = [];
     for (const f of rowFormInputs) {
       if (f.kind === 'weekday') continue; // пересчитывается из даты
-      let v = String(f.input.value ?? '').trim();
-      if (f.kind === 'time' && v) {
-        if (/^\d{1,2}$/.test(v)) v = String(Math.min(23, Number(v))).padStart(2, '0') + ':00';
-        else if (/^\d{1,2}:\d{1,2}$/.test(v)) {
-          const [h, m] = v.split(':');
-          v = String(Math.min(23, Number(h))).padStart(2, '0') + ':' + String(Math.min(59, Number(m))).padStart(2, '0');
-        }
+      let v = '';
+      if (f.kind === 'time') {
+        const sInp = f.input.querySelector('.rf-time-start');
+        const eInp = f.input.querySelector('.rf-time-end');
+        v = buildTimeRangeValue(sInp ? sInp.value : '', eInp ? eInp.value : '');
+      } else if (f.kind === 'checkbox') {
+        v = f.input.checked ? '1' : '';
+      } else {
+        v = String(f.input.value ?? '').trim();
       }
       if (f.kind === 'date' && v) v = fromIsoDate(v); // ISO -> DD.MM.YYYY
       if (f.kind === 'link' && v && !/^https?:\/\//i.test(v)) {
@@ -3953,7 +3995,7 @@
 
       // создаём новую строку, только если писать некуда
       if (!rowId) {
-        const r = await apiFetch(API + '/api/sheets/' + sheet.id + '/rows', {
+        const r = await apiFetch(API + '/api/sheets/' + (sheet ? sheet.id : '') + '/rows', {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({}),
@@ -3990,13 +4032,11 @@
 
       closeRowForm();
       await loadSheet();
-      showToast('Строка заполнена — ' + ok + ' ' + pluralRu(ok, 'поле', 'поля', 'полей'), 'success');
-
       // прокручиваем к созданной строке
       const tr = gridBody.querySelector('tr[data-row-id="' + rowId + '"]');
       if (tr) tr.scrollIntoView({ block: 'center', behavior: 'smooth' });
     } catch (err) {
-      rowFormErr.textContent = err.message;
+      rowFormErr.textContent = errMsg(err, 'Ошибка сохранения');
     } finally {
       rowFormSubmitBtn.disabled = false;
       rowFormSubmitBtn.textContent = oldLabel;
@@ -4004,7 +4044,7 @@
   }
 
   // ---------- История изменений ----------
-  const ACTION_META = {
+  const ACTION_META: Record<string, { icon: string; label: string }> = {
     cell: { icon: '✎', label: 'Правка ячейки' },
     row_add: { icon: '＋', label: 'Добавлена строка' },
     row_delete: { icon: '×', label: 'Удалена строка' },
@@ -4061,9 +4101,10 @@
   }
 
   // подпись должна следовать за ячейкой при прокрутке
+  let historyBadgePlace: (() => void) | null = null;
   function keepBadgeAligned() {
-    if (historyBadge && !historyBadge.classList.contains('hidden') && historyBadge._place) {
-      historyBadge._place();
+    if (historyBadge && !historyBadge.classList.contains('hidden') && historyBadgePlace) {
+      historyBadgePlace();
     }
   }
   window.addEventListener('scroll', keepBadgeAligned, { passive: true });
@@ -4116,11 +4157,11 @@
     requestAnimationFrame(place);
     setTimeout(place, 180);
     setTimeout(place, 420);
-    historyBadge._place = place;
+    historyBadgePlace = place;
   }
 
   // подсветить ячейку/строку/столбец, к которым относится запись
-  let activeHistoryEntry = null;
+  let activeHistoryEntry: HistoryEntry | null = null;
 
   function highlightHistoryEntry(h, rowEl) {
     clearHistoryHighlight();
@@ -4256,14 +4297,14 @@
     historyListEl.innerHTML = '<div class="history-empty">Загрузка…</div>';
     try {
       const q = historyMine && historyMine.checked ? '&mine=1' : '';
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/history?limit=200${q}`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/history?limit=200${q}`, {
         headers: authHeaders(),
       });
       const list = await r.json().catch(() => []);
       if (!r.ok) throw new Error(list.error || 'Не удалось загрузить историю');
       renderHistory(Array.isArray(list) ? list : []);
     } catch (err) {
-      historyListEl.innerHTML = `<div class="history-empty">${escapeHtml(err.message)}</div>`;
+      historyListEl.innerHTML = `<div class="history-empty">${escapeHtml(errMsg(err))}</div>`;
     }
   }
 
@@ -4277,8 +4318,8 @@
   }
 
   function buildHistoryGroups(list) {
-    const groups = [];
-    let current = null;
+    const groups: HistoryGroupItem[] = [];
+    let current: Extract<HistoryGroupItem, { type: 'group' }> | null = null;
 
     list.forEach((h) => {
       const ts = parseSqlDate(h.createdAt);
@@ -4307,9 +4348,9 @@
   }
 
   function groupSummary(g) {
-    const counts = {};
+    const counts: Record<string, number> = {};
     g.items.forEach((h) => { counts[h.action] = (counts[h.action] || 0) + 1; });
-    const parts = [];
+    const parts: string[] = [];
     if (counts.cell) parts.push(counts.cell + ' ' + pluralRu(counts.cell, 'правка', 'правки', 'правок') + ' ячеек');
     if (counts.row_add) parts.push('+' + counts.row_add + ' ' + pluralRu(counts.row_add, 'строка', 'строки', 'строк'));
     if (counts.row_delete) parts.push('−' + counts.row_delete + ' ' + pluralRu(counts.row_delete, 'строка', 'строки', 'строк'));
@@ -4492,12 +4533,10 @@
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось откатить');
-      showToast('Отменено изменений: ' + data.reverted, 'success');
       clearHistoryHighlight();
       await loadSheet();
       await loadHistory();
     } catch (err) {
-      showToast(err.message, 'error');
       btn.disabled = false;
       btn.textContent = old;
     }
@@ -4515,12 +4554,10 @@
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось откатить');
-      showToast('Изменение отменено', 'success');
       clearHistoryHighlight();
       await loadSheet();
       await loadHistory();
     } catch (err) {
-      showToast(err.message, 'error');
       btn.disabled = false;
       btn.textContent = 'Отменить';
     }
@@ -4531,7 +4568,6 @@
 
   function openUsersModal() {
     if (!isAdminNow()) {
-      showToast('Управление доступом доступно только администратору', 'error');
       return;
     }
     usersCreateErr.textContent = '';
@@ -4556,7 +4592,7 @@
       if (!r.ok) throw new Error(list.error || 'Не удалось загрузить список');
       renderUsers(Array.isArray(list) ? list : []);
     } catch (err) {
-      usersListEl.innerHTML = `<div class="users-empty">${escapeHtml(err.message)}</div>`;
+      usersListEl.innerHTML = `<div class="users-empty">${escapeHtml(errMsg(err))}</div>`;
     }
   }
 
@@ -4644,7 +4680,6 @@
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось изменить роль');
-      showToast('Роль обновлена', 'success');
       // если поменяли себе — обновляем интерфейс
       if (currentUser && id === currentUser.id) {
         currentUser.role = data.role;
@@ -4653,7 +4688,6 @@
         render();
       }
     } catch (err) {
-      showToast(err.message, 'error');
       loadUsers(); // откатываем селект к реальному состоянию
     }
   }
@@ -4661,12 +4695,10 @@
   async function changeUserPassword(id, inputEl) {
     const pass = inputEl.value.trim();
     if (!pass) {
-      showToast('Введите новый пароль', 'error');
       inputEl.focus();
       return;
     }
     if (pass.length < 4) {
-      showToast('Пароль — минимум 4 символа', 'error');
       inputEl.focus();
       return;
     }
@@ -4679,9 +4711,7 @@
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось сменить пароль');
       inputEl.value = '';
-      showToast('Пароль изменён', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
@@ -4694,10 +4724,8 @@
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || 'Не удалось удалить');
-      showToast(`Учётная запись «${username}» удалена`);
       loadUsers();
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
@@ -4724,160 +4752,12 @@
       newUserName.value = '';
       newUserPass.value = '';
       newUserName.focus();
-      showToast(`Создан: ${data.username} (${ROLE_LABELS[data.role] || data.role})`, 'success');
       loadUsers();
     } catch (err) {
-      usersCreateErr.textContent = err.message;
+      usersCreateErr.textContent = errMsg(err, 'Не удалось создать');
     } finally {
       newUserAddBtn.disabled = false;
     }
-  }
-
-  // ---------- Пасхалка: «коч» -> КОБИЛДЖОН ----------
-  const KOC_TRIGGER = /(^|[^a-zа-яё])коч([^a-zа-яё]|$)/i;
-  let kocRunning = false;
-  let kocEnabled = false; // выключено по умолчанию — включается секретной кнопкой
-
-  function playKocSound() {
-    let ctx;
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      ctx = new AC();
-    } catch { return; }
-
-    const now = ctx.currentTime;
-
-    // 1) Рёв: низкий пилообразный с падающей высотой
-    const growl = ctx.createOscillator();
-    const growlGain = ctx.createGain();
-    growl.type = 'sawtooth';
-    growl.frequency.setValueAtTime(180, now);
-    growl.frequency.exponentialRampToValueAtTime(38, now + 1.5);
-    growlGain.gain.setValueAtTime(0.0001, now);
-    growlGain.gain.exponentialRampToValueAtTime(0.55, now + 0.03);
-    growlGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.6);
-    growl.connect(growlGain).connect(ctx.destination);
-    growl.start(now);
-    growl.stop(now + 1.7);
-
-    // 2) Визг: высокий треугольник с вибрато
-    const scream = ctx.createOscillator();
-    const screamGain = ctx.createGain();
-    const vibrato = ctx.createOscillator();
-    const vibratoGain = ctx.createGain();
-    scream.type = 'triangle';
-    scream.frequency.setValueAtTime(880, now);
-    scream.frequency.exponentialRampToValueAtTime(2100, now + 0.5);
-    screamGain.gain.setValueAtTime(0.0001, now);
-    screamGain.gain.exponentialRampToValueAtTime(0.2, now + 0.08);
-    screamGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.1);
-    vibrato.frequency.value = 26;
-    vibratoGain.gain.value = 220;
-    vibrato.connect(vibratoGain).connect(scream.frequency);
-    scream.connect(screamGain).connect(ctx.destination);
-    vibrato.start(now);
-    scream.start(now);
-    vibrato.stop(now + 1.2);
-    scream.stop(now + 1.2);
-
-    // 3) Шум: «рык» через фильтр
-    const dur = 1.4;
-    const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
-    }
-    const noise = ctx.createBufferSource();
-    noise.buffer = buf;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(2400, now);
-    filter.frequency.exponentialRampToValueAtTime(180, now + dur);
-    filter.Q.value = 9;
-    const noiseGain = ctx.createGain();
-    noiseGain.gain.setValueAtTime(0.35, now);
-    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-    noise.connect(filter).connect(noiseGain).connect(ctx.destination);
-    noise.start(now);
-    noise.stop(now + dur);
-
-    // 4) Удар в конце
-    const boom = ctx.createOscillator();
-    const boomGain = ctx.createGain();
-    boom.type = 'sine';
-    boom.frequency.setValueAtTime(120, now + 1.15);
-    boom.frequency.exponentialRampToValueAtTime(28, now + 1.9);
-    boomGain.gain.setValueAtTime(0.0001, now + 1.15);
-    boomGain.gain.exponentialRampToValueAtTime(0.7, now + 1.2);
-    boomGain.gain.exponentialRampToValueAtTime(0.0001, now + 2.1);
-    boom.connect(boomGain).connect(ctx.destination);
-    boom.start(now + 1.15);
-    boom.stop(now + 2.15);
-
-    setTimeout(() => { try { ctx.close(); } catch { /* ignore */ } }, 2600);
-  }
-
-  function spawnKocEmojis(container) {
-    const glyphs = ['🐸', '💀', '🔥', '⚡', '👹', '💥', '🪲', '😱'];
-    const count = 22;
-    for (let i = 0; i < count; i++) {
-      const span = document.createElement('span');
-      span.className = 'koc-emoji';
-      span.textContent = glyphs[Math.floor(Math.random() * glyphs.length)];
-      const startX = Math.random() * 100;
-      const startY = Math.random() * 100;
-      const dx = (Math.random() - 0.5) * 140;
-      const dy = (Math.random() - 0.5) * 140;
-      span.style.left = startX + 'vw';
-      span.style.top = startY + 'vh';
-      span.style.setProperty('--dx', dx + 'vw');
-      span.style.setProperty('--dy', dy + 'vh');
-      span.style.setProperty('--rot', (Math.random() * 720 - 360) + 'deg');
-      span.style.animationDelay = (i * 45) + 'ms';
-      container.appendChild(span);
-      setTimeout(() => span.remove(), 2600 + i * 45);
-    }
-  }
-
-  function triggerKoc() {
-    if (kocRunning) return;
-    const overlay = el('koc-overlay');
-    const emojisEl = el('koc-emojis');
-    const textEl = el('koc-text');
-    if (!overlay) return;
-
-    kocRunning = true;
-    document.body.classList.add('koc-active');
-    overlay.classList.remove('hidden');
-    overlay.setAttribute('aria-hidden', 'false');
-
-    // рандомный вариант надписи
-    const variants = ['КОБИЛДЖОН', 'КОБИЛДЖОН', 'КОБИЛДЖОН!', 'КОБИЛДЖООООН'];
-    textEl.textContent = variants[Math.floor(Math.random() * variants.length)];
-
-    playKocSound();
-    spawnKocEmojis(emojisEl);
-
-    const stop = () => {
-      overlay.classList.add('hidden');
-      overlay.setAttribute('aria-hidden', 'true');
-      document.body.classList.remove('koc-active');
-      emojisEl.innerHTML = '';
-      kocRunning = false;
-      window.removeEventListener('keydown', onKey, true);
-      overlay.removeEventListener('click', stop);
-    };
-    const onKey = (e) => {
-      if (e.key === 'Escape' || e.key === 'Enter') {
-        e.preventDefault();
-        e.stopPropagation();
-        stop();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    overlay.addEventListener('click', stop);
-    setTimeout(stop, 4200);
   }
 
   // ---------- Events ----------
@@ -4928,9 +4808,9 @@
 
   // клик по карточке сводки — быстрый фильтр по периоду
   summaryEl.addEventListener('click', (e) => {
-    const card = e.target.closest('.summary-card[data-preset]');
+    const card = (e.target as HTMLElement | null)?.closest<HTMLElement>('.summary-card[data-preset]');
     if (!card) return;
-    datePresetFilter.value = card.dataset.preset;
+    if (card.dataset.preset) datePresetFilter.value = card.dataset.preset;
     customDateRange.classList.toggle('hidden', datePresetFilter.value !== 'custom');
     renderBody();
     updateStats();
@@ -4961,23 +4841,30 @@
   // живой пересчёт дня недели при смене даты
   if (rowFormFields) {
     rowFormFields.addEventListener('change', (e) => {
-      if (e.target && e.target.type === 'date') syncWeekdayPreview();
+      if (e.target instanceof HTMLInputElement && e.target.type === 'date') syncWeekdayPreview();
     });
     rowFormFields.addEventListener('input', (e) => {
-      if (e.target && e.target.type === 'date') syncWeekdayPreview();
+      if (e.target instanceof HTMLInputElement && e.target.type === 'date') syncWeekdayPreview();
     });
     // Enter отправляет форму (кроме textarea)
     rowFormFields.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && e.target && e.target.tagName !== 'TEXTAREA') {
+      if (e.key === 'Enter' && e.target instanceof HTMLElement && e.target.tagName !== 'TEXTAREA') {
         e.preventDefault();
         submitRowForm();
       }
     });
   }
   exportCsvBtn.addEventListener('click', exportCsv);
+  if (importXlsxBtn && importXlsxFile) {
+    importXlsxBtn.addEventListener('click', () => importXlsxFile.click());
+    importXlsxFile.addEventListener('change', (e) => {
+      const file = (e.target as HTMLInputElement | null)?.files?.[0];
+      if (file) importXlsxFileAction(file);
+    });
+  }
   importCsvBtn.addEventListener('click', () => importFile.click());
   importFile.addEventListener('change', (e) => {
-    const file = e.target.files && e.target.files[0];
+    const file = (e.target as HTMLInputElement | null)?.files?.[0];
     if (file) importCsvFile(file);
   });
 
@@ -5031,7 +4918,6 @@
   if (groupBtn) {
     groupBtn.addEventListener('click', () => {
       if (!getDateColumnId()) {
-        showToast('Выберите столбец с датой — без него группировать не по чему', 'error');
         return;
       }
       groupByMonth = !groupByMonth;
@@ -5096,7 +4982,7 @@
       });
     });
 
-    const sizeSel = el('fmt-size');
+    const sizeSel = el<HTMLSelectElement>('fmt-size');
     sizeSel && sizeSel.addEventListener('change', () => {
       applyStyleToSelection({ size: Number(sizeSel.value) });
     });
@@ -5137,10 +5023,10 @@
     set('fmt-wrap', cur.textMode === 'wrap');
     set('fmt-clip', cur.textMode === 'clip');
 
-    const sizeSel = el('fmt-size');
+    const sizeSel = el<HTMLSelectElement>('fmt-size');
     if (sizeSel && cur.size) sizeSel.value = String(cur.size);
 
-    document.querySelectorAll('.fmt-swatch').forEach((sw) => {
+    document.querySelectorAll<HTMLElement>('.fmt-swatch').forEach((sw) => {
       sw.classList.toggle('active', sw.dataset.color === cur.color);
     });
   }
@@ -5148,17 +5034,16 @@
   async function mergeSelection() {
     if (!canEditNow() || !sheet) return;
     const b = selectionBounds();
-    if (!b) { showToast('Выделите ячейки в одной строке', 'error'); return; }
+    if (!b) { return; }
     if (b.r1 !== b.r2) {
-      showToast('Объединять можно только ячейки в одной строке', 'error');
       return;
     }
-    if (b.c1 === b.c2) { showToast('Выделите минимум две ячейки', 'error'); return; }
+    if (b.c1 === b.c2) { return; }
     const rowId = b.visible[b.r1].id;
     const colFrom = columns[b.c1].id;
     const colTo = columns[b.c2].id;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/merge`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/merge`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ rowId, columnFrom: colFrom, columnTo: colTo }),
@@ -5170,45 +5055,43 @@
       renderBody();
 
       const doMerge = async () => {
-        const rr = await apiFetch(API + '/api/sheets/' + sheet.id + '/merge', {
+        const rr = await apiFetch(API + '/api/sheets/' + (sheet ? sheet.id : '') + '/merge', {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ rowId, columnFrom: colFrom, columnTo: colTo }),
         });
         const dd = await rr.json().catch(() => ({}));
-        if (!rr.ok) { showToast(dd.error || 'Не удалось объединить', 'error'); return; }
+        if (!rr.ok) { return; }
         if (!merges.some((m) => m.id === dd.id)) {
           merges.push({ id: dd.id, row_id: rowId, column_from: dd.columnFrom, column_to: dd.columnTo });
         }
         renderBody();
       };
       const doUnmerge = async () => {
-        const rr = await apiFetch(API + '/api/sheets/' + sheet.id + '/unmerge', {
+        const rr = await apiFetch(API + '/api/sheets/' + (sheet ? sheet.id : '') + '/unmerge', {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ rowId, columnId: colFrom }),
         });
         const dd = await rr.json().catch(() => ({}));
-        if (!rr.ok) { showToast(dd.error || 'Не удалось разъединить', 'error'); return; }
+        if (!rr.ok) { return; }
         merges = merges.filter((m) => m.row_id !== rowId
           || !(m.column_from <= colTo && m.column_to >= colFrom));
         renderBody();
       };
       pushCommand('объединение ячеек', doUnmerge, doMerge);
-      showToast('Ячейки объединены — Ctrl+Z чтобы отменить', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
   async function unmergeSelection() {
     if (!canEditNow() || !sheet) return;
     const b = selectionBounds();
-    if (!b) { showToast('Выделите объединённую ячейку', 'error'); return; }
+    if (!b) { return; }
     const rowId = b.visible[b.r1].id;
     const colId = columns[b.c1].id;
     try {
-      const r = await apiFetch(`${API}/api/sheets/${sheet.id}/unmerge`, {
+      const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/unmerge`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ rowId, columnId: colId }),
@@ -5223,7 +5106,7 @@
 
       const redoMerge = async () => {
         for (const m of removed) {
-          const rr = await apiFetch(API + '/api/sheets/' + sheet.id + '/merge', {
+          const rr = await apiFetch(API + '/api/sheets/' + (sheet ? sheet.id : '') + '/merge', {
             method: 'POST',
             headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ rowId: m.row_id, columnFrom: m.column_from, columnTo: m.column_to }),
@@ -5235,7 +5118,7 @@
       };
       const undoMerge = async () => {
         for (const m of removed) {
-          await apiFetch(API + '/api/sheets/' + sheet.id + '/unmerge', {
+          await apiFetch(API + '/api/sheets/' + (sheet ? sheet.id : '') + '/unmerge', {
             method: 'POST',
             headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ rowId: m.row_id, columnId: m.column_from }),
@@ -5245,9 +5128,7 @@
         renderBody();
       };
       pushCommand('разъединение ячеек', redoMerge, undoMerge);
-      showToast('Ячейки разъединены — Ctrl+Z чтобы отменить', 'success');
     } catch (err) {
-      showToast(err.message, 'error');
     }
   }
 
@@ -5256,14 +5137,13 @@
   if (exportXlsxBtn) {
     exportXlsxBtn.addEventListener('click', async () => {
       if (!canEditNow() || !sheet) {
-        showToast('Войдите, чтобы скачать Excel', 'error');
         return;
       }
       exportXlsxBtn.disabled = true;
       const original = exportXlsxBtn.innerHTML;
       exportXlsxBtn.innerHTML = '<span class="btn-icon">↓</span> Готовлю…';
       try {
-        const r = await apiFetch(`${API}/api/sheets/${sheet.id}/export.xlsx`, {
+        const r = await apiFetch(`${API}/api/sheets/${sheet!.id}/export.xlsx`, {
           headers: authHeaders(),
         });
         if (!r.ok) throw new Error('Не удалось сформировать файл');
@@ -5278,9 +5158,7 @@
         a.click();
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(url), 2000);
-        showToast('Excel-файл скачан', 'success');
       } catch (err) {
-        showToast(err.message || 'Ошибка экспорта', 'error');
       } finally {
         exportXlsxBtn.disabled = false;
         exportXlsxBtn.innerHTML = original;
@@ -5288,33 +5166,12 @@
     });
   }
 
-  // секретная кнопка: вкл/выкл пасхалку по слову «коч»
-  function syncKocButton() {
-    const btn = el('koc-btn');
-    if (!btn) return;
-    btn.classList.toggle('active', kocEnabled);
-    btn.title = kocEnabled ? 'Пасхалка включена — напишите «коч»' : '…';
-    btn.setAttribute('aria-label', kocEnabled ? 'Выключить пасхалку' : 'Включить пасхалку');
-  }
-
-  function toggleKoc() {
-    kocEnabled = !kocEnabled;
-    syncKocButton();
-    showToast(
-      kocEnabled ? 'Режим «коч» включён' : 'Режим «коч» выключен',
-      kocEnabled ? 'success' : ''
-    );
-  }
-
-  const kocBtnEl = el('koc-btn');
-  if (kocBtnEl) kocBtnEl.addEventListener('click', toggleKoc);
-  syncKocButton();
-
   // Копирование / вставка диапазона
   function isTextInputTarget(target) {
     if (!target) return false;
-    const tag = (target.tagName || '').toLowerCase();
-    return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(target.isContentEditable);
+    const elTarget = target as HTMLElement;
+    const tag = (elTarget.tagName || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(elTarget.isContentEditable);
   }
 
   document.addEventListener('copy', (e) => {
@@ -5323,9 +5180,8 @@
     const text = rangeToTsv();
     if (!text) return;
     e.preventDefault();
-    e.clipboardData.setData('text/plain', text);
+    e.clipboardData?.setData('text/plain', text);
     internalClipboard = text;
-    showToast('Скопировано');
   });
 
   document.addEventListener('cut', (e) => {
@@ -5334,7 +5190,7 @@
     const text = rangeToTsv();
     if (!text) return;
     e.preventDefault();
-    e.clipboardData.setData('text/plain', text);
+    e.clipboardData?.setData('text/plain', text);
     internalClipboard = text;
     clearFocusedCell();
   });
@@ -5382,7 +5238,7 @@
     if (!loginModal.classList.contains('hidden')) return;
     if (!linkModal.classList.contains('hidden')) return;
 
-    const target = e.target;
+    const target = e.target as HTMLElement | null;
     const tag = (target && target.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || (target && target.isContentEditable)) return;
 
@@ -5438,7 +5294,8 @@
       e.preventDefault();
       clearFocusedCell();
     } else if (e.key.length === 1 && !mod && !e.altKey && canEditNow()) {
-      const col = columns.find((c) => c.id === focusedCell.columnId);
+      const fc = focusedCell;
+      const col = columns.find((c) => c.id === fc.columnId);
       if (!col || columnKind(col) === 'weekday') return;
       const td = gridBody.querySelector(
         `td[data-row-id="${focusedCell.rowId}"][data-col-id="${focusedCell.columnId}"]`
@@ -5446,105 +5303,27 @@
       if (!td) return;
       e.preventDefault();
       startCellEdit(td, focusedCell.rowId, focusedCell.columnId);
-      const editor = td.querySelector('.cell-input, .cell-select');
+      const editor = td.querySelector<HTMLInputElement>('.cell-input, .cell-select');
       if (editor && editor.tagName === 'INPUT') editor.value = e.key;
     }
   });
 
   // клик вне меню столбца — закрыть
   document.addEventListener('mousedown', (e) => {
-    if (openCellMenuEl && !e.target.closest('#cell-menu')) closeCellMenu();
+    if (openCellMenuEl && !(e.target as HTMLElement | null)?.closest('#cell-menu')) closeCellMenu();
     if (!openColumnMenuEl) return;
-    if (e.target.closest('.column-menu') || e.target.closest('.column-menu-btn')) return;
+    const mTarget = e.target as HTMLElement | null;
+    if (mTarget?.closest('.column-menu') || mTarget?.closest('.column-menu-btn')) return;
     closeColumnMenu();
   });
 
   // ---------- Init ----------
-  // ---------- Напоминание о предстоящих мероприятиях ----------
-  const UPCOMING_DAYS = 7;
-  const UPCOMING_DISMISS_KEY = 'sheets_upcoming_dismissed';
 
-  function showUpcomingBanner() {
-    const banner = el('upcoming-banner');
-    const textEl = el('upcoming-text');
-    const listEl = el('upcoming-list');
-    if (!banner || !textEl || !listEl) return;
-
-    const dateCol = columns.find((c) => columnKind(c) === 'date');
-    if (!dateCol) { banner.classList.add('hidden'); return; }
-
-    const timeCol = columns.find((c) => columnKind(c) === 'time');
-    const titleCol = columns.find((c) => /мероприят/i.test(c.name));
-
-    const today = startOfDay(new Date());
-    const horizon = new Date(today);
-    horizon.setDate(horizon.getDate() + UPCOMING_DAYS);
-
-    const upcoming = [];
-    for (const row of rows) {
-      const d = parseDateValue(getCellRaw(row, dateCol.id));
-      if (!d) continue;
-      const ds = startOfDay(d);
-      if (ds.getTime() < today.getTime()) continue;
-      if (ds.getTime() > horizon.getTime()) continue;
-      upcoming.push({
-        date: ds,
-        time: timeCol ? normalizeTimeForInput(getCellRaw(row, timeCol.id)) : '',
-        title: titleCol ? String(getCellRaw(row, titleCol.id) || '') : '',
-      });
-    }
-
-    // сегодняшние — важнее, сортируем по дате
-    upcoming.sort((a, b) => a.date.getTime() - b.date.getTime());
-
-    if (!upcoming.length) { banner.classList.add('hidden'); return; }
-
-    // не показываем повторно до завтра, если закрыли
-    const dismissed = localStorage.getItem(UPCOMING_DISMISS_KEY);
-    const todayKey = today.toISOString().slice(0, 10);
-    if (dismissed === todayKey) { banner.classList.add('hidden'); return; }
-
-    const todayCount = upcoming.filter((u) => isSameDay(u.date, today)).length;
-    textEl.textContent = todayCount
-      ? `Сегодня ${todayCount} ${pluralRu(todayCount, 'мероприятие', 'мероприятия', 'мероприятий')}, на неделе — ещё ${upcoming.length - todayCount}`
-      : `На этой неделе — ${upcoming.length} ${pluralRu(upcoming.length, 'мероприятие', 'мероприятия', 'мероприятий')}`;
-
-    listEl.innerHTML = '';
-    upcoming.slice(0, 3).forEach((u) => {
-      const item = document.createElement('div');
-      item.className = 'upcoming-item';
-
-      const d = document.createElement('span');
-      d.className = 'u-date';
-      d.textContent = isSameDay(u.date, today) ? 'Сегодня' : formatDateDisplayFromDate(u.date);
-
-      const t = document.createElement('span');
-      t.className = 'u-time';
-      t.textContent = u.time ? u.time : '';
-
-      const title = document.createElement('span');
-      title.textContent = u.title ? '— ' + u.title : '';
-
-      item.appendChild(d);
-      if (u.time) item.appendChild(t);
-      item.appendChild(title);
-      listEl.appendChild(item);
-    });
-
-    if (upcoming.length > 3) {
-      const more = document.createElement('div');
-      more.className = 'upcoming-item';
-      more.textContent = `…и ещё ${upcoming.length - 3}`;
-      listEl.appendChild(more);
-    }
-
-    banner.classList.remove('hidden');
-  }
 
   // ---------- Реальное время ----------
-  let sseSource = null;
+  let sseSource: EventSource | null = null;
   let pendingReload = false;
-  let reloadTimer = null;
+  let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   function connectRealtime() {
     if (sseSource) return;
@@ -5553,7 +5332,7 @@
     } catch { return; }
 
     sseSource.onmessage = (ev) => {
-      let payload = null;
+      let payload: any = null;
       try { payload = JSON.parse(ev.data); } catch { return; }
       if (!payload) return;
       if (payload.type === 'hello') return;
@@ -5574,7 +5353,7 @@
 
   // Страховка на случай, если SSE не проходит через прокси.
   // Опрашивает сервер раз в 15 секунд и обновляет, если данные изменились.
-  let fallbackTimer = null;
+  let fallbackTimer: ReturnType<typeof setInterval> | null = null;
   let lastFingerprint = '';
 
   function dataFingerprint() {
@@ -5593,7 +5372,7 @@
       if (document.hidden) return;
       if (riskOfLosingInput()) return;
       try {
-        const r = await apiFetch(API + '/api/sheets/' + sheet.id);
+        const r = await apiFetch(API + '/api/sheets/' + (sheet ? sheet.id : ''));
         if (!r.ok) return;
         const data = await r.json();
         const nextRows = data.rows || [];
@@ -5618,7 +5397,7 @@
 
   function scheduleRemoteReload(payload) {
     // свои изменения не перезагружаем (на всякий случай — сервер их и так не шлёт)
-    clearTimeout(reloadTimer);
+    if (reloadTimer !== null) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => applyRemoteChange(payload), 350);
   }
 
@@ -5671,7 +5450,7 @@
     const keepSel = cellSelection ? { ...cellSelection } : null;
 
     try {
-      const r = await apiFetch(API + '/api/sheets/' + sheet.id);
+      const r = await apiFetch(API + '/api/sheets/' + (sheet ? sheet.id : ''));
       if (!r.ok) return;
       const data = await r.json();
 
@@ -5726,17 +5505,6 @@
     await loadSheet();
     await loadSheetList();
     connectRealtime();
-    showUpcomingBanner();
-
-    const closeBtn = el('upcoming-close');
-    if (closeBtn) {
-      closeBtn.addEventListener('click', () => {
-        const banner = el('upcoming-banner');
-        if (banner) banner.classList.add('hidden');
-        localStorage.setItem(UPCOMING_DISMISS_KEY, new Date().toISOString().slice(0, 10));
-      });
-    }
   }
 
   init();
-})();

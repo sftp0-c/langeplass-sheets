@@ -1,11 +1,17 @@
-# зависимости
+# зависимости и сборка
 node_modules/
+dist/
+public/app.js
 
 # база данных и её временные файлы
 *.sqlite
 *.sqlite.tmp
 *.db
 data/
+
+# бэкапы
+.backups/
+*.bak.*
 
 # секреты
 .env
@@ -18,3 +24,6 @@ server.log
 # служебное ОС
 .DS_Store
 Thumbs.db
+
+# локальный override Docker Compose
+docker-compose.override.yml

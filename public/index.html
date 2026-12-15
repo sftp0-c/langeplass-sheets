@@ -56,13 +56,17 @@
           <button id="export-csv-btn" class="btn btn-secondary" title="Скачать таблицу в формате CSV">
             <span class="btn-icon">↓</span> Экспорт CSV
           </button>
+          <button id="import-xlsx-btn" class="btn btn-secondary auth-only hidden" title="Загрузить данные из Excel (.xlsx)">
+            <span class="btn-icon">↑</span> Импорт Excel
+          </button>
           <button id="import-csv-btn" class="btn btn-secondary auth-only hidden" title="Загрузить данные из CSV">
             <span class="btn-icon">↑</span> Импорт CSV
           </button>
           <button id="insert-link-btn" class="btn btn-secondary auth-only hidden" title="Вставить гиперссылку в ячейку (Ctrl+K при редактировании)">
             <span class="btn-icon">🔗</span> Ссылка
           </button>
-          <input type="file" id="import-file" accept=".csv,text/csv" class="hidden">
+          <input type="file" id="import-file" accept=".csv,.txt,text/csv" class="hidden">
+          <input type="file" id="import-xlsx-file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" class="hidden">
         </div>
       </div>
 
@@ -164,7 +168,6 @@
           <button id="density-btn" class="btn btn-ghost btn-small" title="Компактный вид таблицы">Компактно</button>
           <button id="fullscreen-btn" class="btn btn-ghost btn-small" title="Таблица на весь экран">На весь экран</button>
           <button id="print-btn" class="btn btn-ghost btn-small" title="Распечатать таблицу">Печать</button>
-          <button id="koc-btn" class="btn-secret" title="…" aria-label="…">•</button>
         </div>
         <div class="flex-spacer"></div>
         <div class="toolbar-group auth-only hidden" id="bulk-actions">
@@ -238,18 +241,6 @@
         <button id="login-submit" class="btn btn-primary">Войти</button>
       </div>
     </div>
-  </div>
-
-  <div id="toast" class="toast hidden"></div>
-
-  <!-- Напоминание о предстоящих мероприятиях -->
-  <div id="upcoming-banner" class="upcoming-banner hidden" role="status">
-    <div class="upcoming-icon">🔔</div>
-    <div class="upcoming-body">
-      <div id="upcoming-text" class="upcoming-text"></div>
-      <div id="upcoming-list" class="upcoming-list"></div>
-    </div>
-    <button id="upcoming-close" class="upcoming-close" aria-label="Скрыть">×</button>
   </div>
 
   <!-- Управление доступом -->
@@ -370,15 +361,6 @@
 
   <!-- Контекстное меню ячейки -->
   <div id="cell-menu" class="cell-menu hidden" role="menu"></div>
-
-  <!-- Пасхалка -->
-  <div id="koc-overlay" class="koc-overlay hidden" aria-hidden="true">
-    <div id="koc-flash" class="koc-flash"></div>
-    <div class="koc-content">
-      <div id="koc-text" class="koc-text">КОБИЛДЖОН</div>
-    </div>
-    <div id="koc-emojis" class="koc-emojis"></div>
-  </div>
 
   <script src="app.js"></script>
 </body>
